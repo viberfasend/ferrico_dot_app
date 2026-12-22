@@ -3,7 +3,7 @@
 // Plain Node, no dependencies. See docs/releasing.md.
 //
 //   node scripts/release.mjs prepare         bump files + CHANGELOG (env BUMP)
-//   node scripts/release.mjs plan            is this commit a release? (env EVENT_NAME, BEFORE, SHA)
+//   node scripts/release.mjs plan            is this commit a release? (env EVENT_NAME)
 //   node scripts/release.mjs notes X.Y.Z     print that version's CHANGELOG section
 //   node scripts/release.mjs check-assets X.Y.Z DIR
 
@@ -164,29 +164,8 @@ export function prepare(cwd, requested = 'auto', date = new Date().toISOString()
   return { version, section }
 }
 
-/**
- * Subjects of the commits a push brought in. Falls back to the head commit when
- * `before` is missing, all zeros (new branch) or not an ancestor (force push).
- */
-export function pushedSubjects(cwd, before, sha = 'HEAD') {
-  let range = ['-1', sha]
-  if (before && !/^0+$/.test(before)) {
-    try {
-      execFileSync('git', ['merge-base', '--is-ancestor', before, sha], { cwd, stdio: 'ignore' })
-      range = [`${before}..${sha}`]
-    } catch {
-      // Unknown or unrelated commit: keep the head commit.
-    }
-  }
-  return git(cwd, 'log', ...range, '--pretty=format:%s').split('\n')
-}
-
-/**
- * Release only an untagged version, on a manual run or on a push that brought in
- * its release commit. Any commit of the push counts: after "rebase and merge" an
- * extra changelog edit is the head commit.
- */
-export function plan(cwd, { eventName, before, sha } = {}) {
+/** Release only an untagged version, from a release commit or a manual run. */
+export function plan(cwd, eventName) {
   const version = readVersion(cwd)
   for (const [file, pattern] of VERSION_FILES) {
     const other = match(cwd, file, pattern).version
@@ -195,12 +174,8 @@ export function plan(cwd, { eventName, before, sha } = {}) {
     }
   }
   const tagged = git(cwd, 'tag', '--list', `v${version}`).trim() !== ''
-  const releaseSubject = new RegExp(
-    `^chore\\(release\\): ${version.replaceAll('.', '\\.')}( \\(#\\d+\\))?$`,
-  )
-  const wanted =
-    eventName === 'workflow_dispatch' ||
-    pushedSubjects(cwd, before, sha).some((s) => releaseSubject.test(s))
+  const subject = git(cwd, 'log', '-1', '--pretty=format:%s')
+  const wanted = eventName === 'workflow_dispatch' || subject.startsWith('chore(release): ')
   return { version, release: !tagged && wanted }
 }
 
@@ -238,7 +213,7 @@ function main([command, ...args], env) {
     console.log(section)
     output({ version })
   } else if (command === 'plan') {
-    output(plan(cwd, { eventName: env.EVENT_NAME, before: env.BEFORE, sha: env.SHA || undefined }))
+    output(plan(cwd, env.EVENT_NAME))
   } else if (command === 'notes') {
     const notes = extractSection(readFileSync(join(cwd, 'CHANGELOG.md'), 'utf8'), args[0])
     console.log(notes || 'No user-facing changes.')

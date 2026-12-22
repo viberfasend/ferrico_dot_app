@@ -1,6 +1,6 @@
 name: Release
 
-# Runs on every push to main, but only a push that brings in the release commit
+# Runs on every push to main, but only a merged release PR
 # (`chore(release): X.Y.Z`, see release-pr.yml) gets past the cheap `plan` job.
 # Run it by hand on main to retry a release that failed. See docs/releasing.md.
 on:
@@ -9,13 +9,11 @@ on:
   workflow_dispatch:
 
 # Release runs queue behind each other and are never cancelled. Other pushes get
-# their own group, so they can't push a waiting release out of the queue. Like
-# `plan`, this looks at every commit of the push (a JSON string that starts with
-# the release subject), not only at the head commit.
+# their own group, so they can't push a waiting release out of the queue.
 concurrency:
   group: >-
     release-${{ (github.event_name == 'workflow_dispatch'
-    || contains(toJSON(github.event.commits.*.message), '"chore(release): '))
+    || startsWith(github.event.head_commit.message, 'chore(release): '))
     && 'queue' || github.run_id }}
   cancel-in-progress: false
 
@@ -47,8 +45,6 @@ jobs:
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-          SHA: ${{ github.sha }}
         run: node scripts/release.mjs plan
 
   build:

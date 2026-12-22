@@ -33,8 +33,8 @@ bun tauri dev        # starts Vite + the Tauri desktop app
 ## Releases
 
 Release PR flow, see `docs/releasing.md`. Don't bump versions, tag or push release
-commits by hand. PRs merge with "Rebase and merge" only, so every commit needs a
-Conventional Commits message. New CI jobs go into `needs` of the `CI passed` job in `ci.yml`.
+commits by hand. PRs are squash-merged: the PR title must be a Conventional Commit
+and needs `!` for a breaking change. New CI jobs go into `needs` of the `CI passed` job in `ci.yml`.
 
 ## Platform notes
 

@@ -8,12 +8,12 @@ too.
 1. Actions → **Release PR** → *Run workflow* on `main`. Leave `bump` on `auto`.
 2. It opens (or updates) the pull request `chore(release): X.Y.Z` from the branch
    `release/next`, with the new version and the `CHANGELOG.md` section.
-3. Check the changelog. You may edit it in an extra commit on the pull request,
-   for example `docs(release): edit changelog`. Running the workflow again
-   overwrites those edits.
-4. **Rebase and merge.** If `main` got new commits since the pull request was
-   made, run **Release PR** again first: they would be part of the release
-   without being in the changelog.
+3. Check the changelog. You may edit it in an extra commit on the pull request;
+   it is squashed with the rest. Running the workflow again overwrites those
+   edits.
+4. **Squash and merge** and keep the title. If `main` got new commits since the
+   pull request was made, run **Release PR** again first: they would be part of
+   the release without being in the changelog.
 5. The **Release** workflow builds the desktop packages and the Android APKs.
    Approve the `release` job; it publishes the GitHub Release and the tag
    `vX.Y.Z`.
@@ -32,11 +32,11 @@ It is the last `vX.Y.Z` tag plus the highest bump in the
 With none of these, the workflow fails unless you choose a `bump`. Version 1.0.0
 only happens with `bump: major`.
 
-Pull requests are merged with **Rebase and merge** only. Every commit lands on
-`main` and counts for the version, so each needs a Conventional Commits message.
-
-A push to `main` starts a release when the tag `vX.Y.Z` is missing and one of the
-pushed commits is `chore(release): X.Y.Z` for the version in the manifest.
+Pull requests are merged with **Squash and merge** only. The PR title becomes the
+commit on `main` and decides the version, so it must follow Conventional Commits;
+a breaking change needs `!` in the title. The `PR title` workflow checks the
+format. It is not a required check, because a release PR opened by the workflow
+doesn't trigger it.
 
 The version lives in `package.json`, `src-tauri/tauri.conf.json`,
 `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. The browser extension

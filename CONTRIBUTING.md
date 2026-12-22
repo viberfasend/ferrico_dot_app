@@ -62,7 +62,7 @@ cargo clippy --all-targets
 - **Rust** — keep `db.rs` functions pure and testable; keep commands thin. Resolve all `clippy` warnings.
 - **Tests** — new behavior should come with tests. Backend tests use in-memory SQLite (no fixtures); frontend tests use Vitest + Testing Library.
 
-## Commit messages
+## Commit messages and PR titles
 
 We follow [Conventional Commits](https://www.conventionalcommits.org/). The type prefix drives the changelog:
 
@@ -75,7 +75,7 @@ docs(readme): document the browser extension
 
 Common types: `feat`, `fix`, `perf`, `docs`, `refactor`, `test`, `chore`.
 
-Pull requests are merged with **Rebase and merge** only. Every commit lands on `main` and counts for the next version, so each one needs a Conventional Commits message.
+Pull requests are merged with **Squash and merge** only, so the **PR title** becomes the commit on `main` and decides the next version. It must follow this format; a breaking change needs `!` in the title (`feat(db)!: new backup format`).
 
 ## Pull request process
 
