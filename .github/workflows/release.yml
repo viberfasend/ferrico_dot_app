@@ -1,185 +1,56 @@
 name: Release
 
+# Runs on every push to main, but only a merged release PR
+# (`chore(release): X.Y.Z`, see release-pr.yml) gets past the cheap `plan` job.
+# Run it by hand on main to retry a release that failed. See docs/releasing.md.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      bump:
-        description: 'Version bump (empty = auto-detect from commits)'
-        required: false
-        default: ''
-        type: choice
-        options:
-          - ''
-          - patch
-          - minor
-          - major
+
+# Release runs queue behind each other and are never cancelled. Other pushes get
+# their own group, so they can't push a waiting release out of the queue.
+concurrency:
+  group: >-
+    release-${{ (github.event_name == 'workflow_dispatch'
+    || startsWith(github.event.head_commit.message, 'chore(release): '))
+    && 'queue' || github.run_id }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  prepare:
-    name: Prepare release
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+  plan:
+    name: Plan release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
-      version: ${{ steps.calc.outputs.version }}
-      tag: ${{ steps.calc.outputs.tag }}
-      changelog: ${{ steps.calc.outputs.changelog }}
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
 
     steps:
+      - name: Refuse other branches
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases are made from main only."
+          exit 1
+
+      # Full history and tags: the plan needs to know if vX.Y.Z exists.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Calculate version and changelog
-        id: calc
+      - name: Plan
+        id: plan
         env:
-          BUMP_OVERRIDE: ${{ inputs.bump }}
-        run: |
-          python3 - <<'PYEOF'
-          import subprocess, re, json, os
-          from pathlib import Path
-
-          try:
-              last_tag = subprocess.check_output(['git', 'describe', '--tags', '--abbrev=0']).decode().strip()
-              range_spec = f'{last_tag}..HEAD'
-          except subprocess.CalledProcessError:
-              last_tag = ''
-              range_spec = 'HEAD'
-
-          raw = subprocess.check_output(['git', 'log', range_spec, '--pretty=format:%s%x1f%b%x1e']).decode()
-
-          # Breaking: `type!:` in the subject or a BREAKING CHANGE footer in the body.
-          def is_breaking(subject, body):
-              return bool(re.match(r'^[a-z]+(\(.+\))?!:', subject)
-                          or re.search(r'^BREAKING[ -]CHANGE: ', body, re.M))
-
-          commits = []
-          for entry in raw.split('\x1e'):
-              subject, _, body = entry.strip('\n').partition('\x1f')
-              if subject and not subject.startswith('Merge '):
-                  commits.append((subject, is_breaking(subject, body)))
-
-          if not commits:
-              print("No commits since last release")
-              raise SystemExit(1)
-
-          bump_override = os.environ.get('BUMP_OVERRIDE', '').strip()
-          bump = 'patch'
-          for c, is_break in commits:
-              if is_break:
-                  bump = 'major'; break
-              if re.match(r'^feat(\(.+\))?:', c):
-                  bump = 'minor'
-          if bump_override in ('major', 'minor', 'patch'):
-              bump = bump_override
-
-          pkg = json.loads(Path('package.json').read_text())
-          major, minor, patch = map(int, pkg['version'].split('.'))
-          if bump == 'major':   new_ver = f'{major+1}.0.0'
-          elif bump == 'minor': new_ver = f'{major}.{minor+1}.0'
-          else:                 new_ver = f'{major}.{minor}.{patch+1}'
-
-          breaking, feats, fixes, perfs = [], [], [], []
-          for c, is_break in commits:
-              if is_break:
-                  breaking.append(re.sub(r'^[a-z]+(\(.+\))?!?:\s*', '', c))
-              elif re.match(r'^feat(\(.+\))?:', c):
-                  feats.append(re.sub(r'^feat(\(.+\))?: ', '', c))
-              elif re.match(r'^fix(\(.+\))?:', c):
-                  fixes.append(re.sub(r'^fix(\(.+\))?: ', '', c))
-              elif re.match(r'^perf(\(.+\))?:', c):
-                  perfs.append(re.sub(r'^perf(\(.+\))?: ', '', c))
-
-          parts = []
-          if breaking: parts.append('### Breaking Changes\n\n' + '\n'.join(f'- {x}' for x in breaking))
-          if feats:    parts.append('### Features\n\n'          + '\n'.join(f'- {x}' for x in feats))
-          if fixes:    parts.append('### Bug Fixes\n\n'          + '\n'.join(f'- {x}' for x in fixes))
-          if perfs:    parts.append('### Performance\n\n'        + '\n'.join(f'- {x}' for x in perfs))
-          changelog = '\n\n'.join(parts)
-
-          gho = os.environ['GITHUB_OUTPUT']
-          with open(gho, 'a') as f:
-              f.write(f'version={new_ver}\n')
-              f.write(f'tag=v{new_ver}\n')
-              delim = 'CHANGELOG_HEREDOC_EOF'
-              f.write(f'changelog<<{delim}\n{changelog}\n{delim}\n')
-
-          print(f'Bump: {bump} → {new_ver}')
-          PYEOF
-
-      - name: Update package.json version
-        env:
-          VERSION: ${{ steps.calc.outputs.version }}
-        run: |
-          python3 - <<'PYEOF'
-          import json, os
-          from pathlib import Path
-          p = Path('package.json')
-          pkg = json.loads(p.read_text())
-          pkg['version'] = os.environ['VERSION']
-          p.write_text(json.dumps(pkg, indent=2) + '\n')
-          PYEOF
-
-      - name: Update tauri.conf.json version
-        env:
-          VERSION: ${{ steps.calc.outputs.version }}
-        run: |
-          python3 - <<'PYEOF'
-          import json, os
-          from pathlib import Path
-          p = Path('src-tauri/tauri.conf.json')
-          conf = json.loads(p.read_text())
-          conf['version'] = os.environ['VERSION']
-          p.write_text(json.dumps(conf, indent=2) + '\n')
-          PYEOF
-
-      - name: Update Cargo.toml version
-        env:
-          VERSION: ${{ steps.calc.outputs.version }}
-        run: |
-          sed -i "0,/^version = .*/s//version = \"$VERSION\"/" src-tauri/Cargo.toml
-
-      - name: Update CHANGELOG.md
-        env:
-          VERSION: ${{ steps.calc.outputs.version }}
-          CHANGELOG: ${{ steps.calc.outputs.changelog }}
-        run: |
-          python3 - <<'PYEOF'
-          import os
-          from pathlib import Path
-          from datetime import date
-
-          version = os.environ['VERSION']
-          changelog = os.environ['CHANGELOG']
-          today = date.today().isoformat()
-
-          p = Path('CHANGELOG.md')
-          content = p.read_text()
-          lines = content.split('\n')
-
-          new_entry = f'## [{version}] - {today}\n\n{changelog}\n'
-          # Insert after the first line (the # Changelog heading)
-          lines.insert(1, '\n' + new_entry)
-          p.write_text('\n'.join(lines))
-          PYEOF
-
-      - name: Commit and tag
-        env:
-          VERSION: ${{ steps.calc.outputs.version }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml CHANGELOG.md
-          git commit -m "chore(release): v$VERSION"
-          git tag "v$VERSION"
-          git push origin HEAD:main
-          git push origin "v$VERSION"
+          EVENT_NAME: ${{ github.event_name }}
+        run: node scripts/release.mjs plan
 
   build:
     name: Build (${{ matrix.artifact-name }})
-    needs: prepare
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: ${{ matrix.platform }}
     strategy:
       fail-fast: false
@@ -200,8 +71,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.tag }}
 
       - uses: oven-sh/setup-bun@v2
 
@@ -281,21 +150,14 @@ jobs:
   # Android is its own job rather than a matrix entry: it needs a JDK, the
   # Android SDK/NDK and cross-compilation targets, none of which the desktop
   # platforms use.
-  #
-  # If this job fails the run goes red — but the `release` job below still
-  # publishes (see its `if:`). `prepare` has already pushed the tag by then, so
-  # letting a mobile-only hiccup abort the workflow would strand a tag with no
-  # release at all. Shipping without an APK is recoverable; a stranded tag is
-  # not. The red run is deliberate: a missing APK should be loud, not silent.
   android:
     name: Build (android)
-    needs: prepare
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Set up JDK
         uses: actions/setup-java@v4
@@ -348,8 +210,7 @@ jobs:
       # install it over the previous version.
       #
       # Fail loudly if the secrets are missing: an unsigned release APK is
-      # uninstallable, and the `release` job below ships desktop artifacts
-      # even when this job goes red.
+      # uninstallable.
       - name: Set up release keystore
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -383,7 +244,7 @@ jobs:
 
       - name: Stage APK
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p staged-artifacts
@@ -408,20 +269,20 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The only job that can write. It waits for approval in the `release`
+  # environment. The tag is created by publishing the release, so a failed run
+  # leaves no tag behind and can simply be run again.
   release:
     name: Create GitHub release
-    needs: [prepare, build, android]
-    # Publish as long as the desktop bundles are there. `!cancelled()` overrides
-    # the default "skip if a dependency failed", so a failed `android` job does
-    # not block the release — the desktop artifacts still ship and the APK is
-    # simply absent from the assets.
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    needs: [plan, build, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.tag }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -429,15 +290,35 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
+      - name: Check that all packages are there
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: node scripts/release.mjs check-assets "$VERSION" release-artifacts
+
       - name: Create GitHub release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          CHANGELOG: ${{ needs.prepare.outputs.changelog }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          printf '%s' "$CHANGELOG" > release-notes.md
+          set -euo pipefail
+          export TAG="v$VERSION"
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft)"')
+          if grep -q ' false$' <<<"$existing"; then
+            echo "::error::Release $TAG is already published. Not touching it."
+            exit 1
+          fi
+          # Drafts left over from a failed run.
+          while read -r id _; do
+            [ -z "$id" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done <<<"$existing"
+
+          node scripts/release.mjs notes "$VERSION" > release-notes.md
           readarray -t FILES < <(find release-artifacts -type f | sort)
           gh release create "$TAG" \
+            --draft \
+            --target "$GITHUB_SHA" \
             --title "Release $TAG" \
             --notes-file release-notes.md \
             "${FILES[@]}"
+          gh release edit "$TAG" --draft=false

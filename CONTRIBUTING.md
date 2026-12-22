@@ -83,6 +83,8 @@ Common types: `feat`, `fix`, `perf`, `docs`, `refactor`, `test`, `chore`.
 4. Open a pull request against `main` and fill in the template. Link any related issue.
 5. Ensure CI passes. A maintainer will review and may request changes.
 
+Releases are described in [`docs/releasing.md`](docs/releasing.md). Don't edit version numbers by hand.
+
 ## License of contributions
 
 Ferrico is licensed under **GPL-3.0-or-later**. By submitting a contribution, you agree that your work will be licensed under the same terms. Don't submit code you don't have the right to license this way.

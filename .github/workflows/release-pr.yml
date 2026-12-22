@@ -1,0 +1,93 @@
+name: Release PR
+
+# Opens or updates the pull request that bumps the version and CHANGELOG.md.
+# Merging it starts release.yml. See docs/releasing.md.
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump (auto = from the commits)'
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-pr:
+    name: Open release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+
+    steps:
+      - name: Refuse other branches
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases are made from main only."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Bump version and changelog
+        id: prepare
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: node scripts/release.mjs prepare
+
+      - name: Push release/next
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C release/next
+          git commit -am "chore(release): $VERSION"
+          git push --force origin release/next
+
+      - name: Open or update the pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          title="chore(release): $VERSION"
+          {
+            echo "Merging this releases **v$VERSION**: the Release workflow builds all packages,"
+            echo "waits for approval in the \`release\` environment, then publishes the GitHub"
+            echo "Release and the tag."
+            echo
+            echo "You may edit \`CHANGELOG.md\` in this pull request. Running **Release PR** again"
+            echo "overwrites those edits. Use **squash and merge**."
+            echo
+            node scripts/release.mjs notes "$VERSION"
+          } > pr-body.md
+          number=$(gh pr list --head release/next --base main --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --title "$title" --body-file pr-body.md
+          else
+            gh pr create --head release/next --base main --title "$title" --body-file pr-body.md
+          fi
+
+      # Events caused by GITHUB_TOKEN start no workflows, so start CI by hand.
+      - name: Run CI on the release branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run ci.yml --ref release/next
