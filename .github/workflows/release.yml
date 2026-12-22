@@ -93,7 +93,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: src-tauri
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -184,7 +184,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: src-tauri
           # Cross-compiled artifacts don't share a cache with the host build.
           key: android-release
 
