@@ -27,7 +27,7 @@ concurrency:
 jobs:
   build:
     name: Build debug APK
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -72,7 +72,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: src-tauri
           # Cross-compiled artifacts don't share a cache with the host build.
           key: android-${{ steps.scope.outputs.all == 'true' && 'all' || 'arm64' }}
 

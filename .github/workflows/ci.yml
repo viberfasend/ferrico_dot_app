@@ -15,7 +15,7 @@ jobs:
   # ── Rust backend tests ─────────────────────────────────────────────────────
   backend:
     name: Rust tests
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: src-tauri
@@ -39,7 +39,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workdir: src-tauri
+          workspaces: src-tauri
 
       - name: Run tests
         run: cargo test --workspace
@@ -47,7 +47,7 @@ jobs:
   # ── Frontend tests & type checking ────────────────────────────────────────
   frontend:
     name: Frontend tests & typecheck
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
 
     steps:
       - uses: actions/checkout@v4
