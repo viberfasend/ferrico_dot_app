@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
+  # release-pr.yml starts CI this way for the release branch.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -62,3 +64,22 @@ jobs:
 
       - name: Type check
         run: bun run typecheck
+
+  # ── Gate ───────────────────────────────────────────────────────────────────
+  # The only required status check. Add every new job to `needs`.
+  gate:
+    name: CI passed
+    if: ${{ always() }}
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check job results
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          if [ "$FAILED" = "true" ]; then
+            echo "::error::A CI job failed or was cancelled."
+            exit 1
+          fi
