@@ -75,6 +75,8 @@ docs(readme): document the browser extension
 
 Common types: `feat`, `fix`, `perf`, `docs`, `refactor`, `test`, `chore`.
 
+Pull requests are merged with **Rebase and merge** only. Every commit lands on `main` and counts for the next version, so each one needs a Conventional Commits message.
+
 ## Pull request process
 
 1. **Fork** the repo and create a branch from `main` (e.g. `feat/tag-colors` or `fix/import-crash`).

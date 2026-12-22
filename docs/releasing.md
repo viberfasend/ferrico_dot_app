@@ -8,10 +8,12 @@ too.
 1. Actions → **Release PR** → *Run workflow* on `main`. Leave `bump` on `auto`.
 2. It opens (or updates) the pull request `chore(release): X.Y.Z` from the branch
    `release/next`, with the new version and the `CHANGELOG.md` section.
-3. Check the changelog. You may edit it in the pull request. Running the
-   workflow again overwrites those edits.
-4. **Squash and merge.** With "rebase and merge", an extra edit commit would be
-   the last one on `main` and no release would start.
+3. Check the changelog. You may edit it in an extra commit on the pull request,
+   for example `docs(release): edit changelog`. Running the workflow again
+   overwrites those edits.
+4. **Rebase and merge.** If `main` got new commits since the pull request was
+   made, run **Release PR** again first: they would be part of the release
+   without being in the changelog.
 5. The **Release** workflow builds the desktop packages and the Android APKs.
    Approve the `release` job; it publishes the GitHub Release and the tag
    `vX.Y.Z`.
@@ -28,8 +30,13 @@ It is the last `vX.Y.Z` tag plus the highest bump in the
 | `fix`, `perf`                                     | patch               |
 
 With none of these, the workflow fails unless you choose a `bump`. Version 1.0.0
-only happens with `bump: major`. With squash merges, the pull request's commit
-subject decides the type.
+only happens with `bump: major`.
+
+Pull requests are merged with **Rebase and merge** only. Every commit lands on
+`main` and counts for the version, so each needs a Conventional Commits message.
+
+A push to `main` starts a release when the tag `vX.Y.Z` is missing and one of the
+pushed commits is `chore(release): X.Y.Z` for the version in the manifest.
 
 The version lives in `package.json`, `src-tauri/tauri.conf.json`,
 `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. The browser extension

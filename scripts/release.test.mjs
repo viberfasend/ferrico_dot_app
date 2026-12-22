@@ -132,38 +132,65 @@ describe('prepare, against a real repo', () => {
 })
 
 describe('plan', () => {
-  function releaseCommit(subject) {
+  const head = (dir) => git(dir, 'rev-parse', 'HEAD').trim()
+  const push = (dir, before) => plan(dir, { eventName: 'push', before, sha: head(dir) })
+  const dispatch = (dir) => plan(dir, { eventName: 'workflow_dispatch' })
+
+  /** A repo with a merged release commit, and the SHA main had before it. */
+  function releaseCommit(subject = 'chore(release): 0.19.0') {
     const dir = makeRepo()
     commit(dir, 'feat: a')
+    const before = head(dir)
     prepare(dir)
     git(dir, 'add', '.')
     commit(dir, subject)
-    return dir
+    return { dir, before }
   }
 
-  it('releases a rebased or squashed release commit', () => {
+  it('releases a release commit, with or without a PR number', () => {
     for (const subject of ['chore(release): 0.19.0', 'chore(release): 0.19.0 (#140)']) {
-      expect(plan(releaseCommit(subject), 'push')).toEqual({ version: '0.19.0', release: true })
+      const { dir, before } = releaseCommit(subject)
+      expect(push(dir, before)).toEqual({ version: '0.19.0', release: true })
     }
   })
 
-  it('skips a normal push, but lets a manual run retry', () => {
-    const dir = releaseCommit('chore(release): 0.19.0')
+  it('finds the release commit under an extra changelog edit', () => {
+    const { dir, before } = releaseCommit()
+    commit(dir, 'docs(release): edit changelog')
+    expect(push(dir, before).release).toBe(true)
+  })
+
+  it('ignores a release commit of another version', () => {
+    const { dir, before } = releaseCommit('chore(release): 0.19.01')
+    expect(push(dir, before).release).toBe(false)
+  })
+
+  it('does not release on an unrelated push after a failed release', () => {
+    const { dir } = releaseCommit()
+    const before = head(dir)
     commit(dir, 'fix: the release build')
-    expect(plan(dir, 'push').release).toBe(false)
-    expect(plan(dir, 'workflow_dispatch').release).toBe(true)
+    expect(push(dir, before).release).toBe(false)
+    expect(dispatch(dir).release).toBe(true)
+  })
+
+  it('looks at the head commit only when "before" is no use', () => {
+    const { dir } = releaseCommit()
+    const unknown = ['', undefined, '0'.repeat(40), 'f'.repeat(40)]
+    for (const before of unknown) expect(push(dir, before).release).toBe(true)
+    commit(dir, 'docs(release): edit changelog')
+    for (const before of unknown) expect(push(dir, before).release).toBe(false)
   })
 
   it('never releases a tagged version again', () => {
     const dir = makeRepo()
-    expect(plan(dir, 'push').release).toBe(false)
-    expect(plan(dir, 'workflow_dispatch').release).toBe(false)
+    expect(push(dir).release).toBe(false)
+    expect(dispatch(dir).release).toBe(false)
   })
 
   it('fails when the version files disagree', () => {
     const dir = makeRepo()
     writeFileSync(join(dir, 'src-tauri/Cargo.toml'), 'version = "0.1.0"\n')
-    expect(() => plan(dir, 'push')).toThrow(/Cargo\.toml says 0\.1\.0/)
+    expect(() => push(dir)).toThrow(/Cargo\.toml says 0\.1\.0/)
   })
 })
 

@@ -73,8 +73,10 @@ jobs:
             echo "waits for approval in the \`release\` environment, then publishes the GitHub"
             echo "Release and the tag."
             echo
-            echo "You may edit \`CHANGELOG.md\` in this pull request. Running **Release PR** again"
-            echo "overwrites those edits. Use **squash and merge**."
+            echo "Use **Rebase and merge**. You may edit \`CHANGELOG.md\` in an extra commit, for"
+            echo "example \`docs(release): edit changelog\`. Every commit lands on \`main\`, so each"
+            echo "needs a Conventional Commits message. Running **Release PR** again overwrites"
+            echo "those edits. If \`main\` moved since this PR was made, run it again first."
             echo
             node scripts/release.mjs notes "$VERSION"
           } > pr-body.md
