@@ -48,8 +48,18 @@ jobs:
               last_tag = ''
               range_spec = 'HEAD'
 
-          raw = subprocess.check_output(['git', 'log', range_spec, '--pretty=format:%s']).decode().strip()
-          commits = [c for c in raw.split('\n') if c and not c.startswith('Merge ')]
+          raw = subprocess.check_output(['git', 'log', range_spec, '--pretty=format:%s%x1f%b%x1e']).decode()
+
+          # Breaking: `type!:` in the subject or a BREAKING CHANGE footer in the body.
+          def is_breaking(subject, body):
+              return bool(re.match(r'^[a-z]+(\(.+\))?!:', subject)
+                          or re.search(r'^BREAKING[ -]CHANGE: ', body, re.M))
+
+          commits = []
+          for entry in raw.split('\x1e'):
+              subject, _, body = entry.strip('\n').partition('\x1f')
+              if subject and not subject.startswith('Merge '):
+                  commits.append((subject, is_breaking(subject, body)))
 
           if not commits:
               print("No commits since last release")
@@ -57,8 +67,8 @@ jobs:
 
           bump_override = os.environ.get('BUMP_OVERRIDE', '').strip()
           bump = 'patch'
-          for c in commits:
-              if 'BREAKING CHANGE' in c or re.match(r'^[a-z]+(\(.+\))?!:', c):
+          for c, is_break in commits:
+              if is_break:
                   bump = 'major'; break
               if re.match(r'^feat(\(.+\))?:', c):
                   bump = 'minor'
@@ -72,8 +82,8 @@ jobs:
           else:                 new_ver = f'{major}.{minor}.{patch+1}'
 
           breaking, feats, fixes, perfs = [], [], [], []
-          for c in commits:
-              if 'BREAKING CHANGE' in c or re.match(r'^[a-z]+(\(.+\))?!:', c):
+          for c, is_break in commits:
+              if is_break:
                   breaking.append(re.sub(r'^[a-z]+(\(.+\))?!?:\s*', '', c))
               elif re.match(r'^feat(\(.+\))?:', c):
                   feats.append(re.sub(r'^feat(\(.+\))?: ', '', c))
