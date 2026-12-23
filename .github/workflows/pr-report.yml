@@ -53,12 +53,14 @@ jobs:
         run: bun install --frozen-lockfile
 
       # ── Run Rust tests ──────────────────────────────────────────────────────
+      # One instrumented run gives both the test results and the coverage, so the
+      # workspace is compiled once here and not twice.
       - name: Run Rust tests
         id: rust_tests
         working-directory: src-tauri
         continue-on-error: true
         run: |
-          cargo test --workspace 2>&1 | tee ../rust-test-output.txt
+          cargo llvm-cov --workspace --no-report 2>&1 | tee ../rust-test-output.txt
           echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Collect Rust coverage
@@ -66,7 +68,7 @@ jobs:
         working-directory: src-tauri
         continue-on-error: true
         run: |
-          cargo llvm-cov --workspace --text 2>/dev/null | tee ../rust-coverage.txt || true
+          cargo llvm-cov report --text 2>/dev/null | tee ../rust-coverage.txt || true
 
       # ── Run frontend tests ──────────────────────────────────────────────────
       - name: Run frontend tests
