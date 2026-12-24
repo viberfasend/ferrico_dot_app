@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.18.3] - 2026-12-24
+
+### Bug Fixes
+
+- patch dependency advisories and preserve settings on token creation (#145)
+- detect BREAKING CHANGE footers when releasing
+
+
 ## [0.18.2] - 2026-11-18
 
 ### Bug Fixes
