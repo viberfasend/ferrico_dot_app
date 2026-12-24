@@ -932,23 +932,36 @@ async fn background_cover_scanner(db: Arc<Mutex<Connection>>, app: AppHandle) {
 
 fn load_or_create_token(data_dir: &Path) -> String {
     let path = data_dir.join("settings.json");
-    if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(t) = v["api_token"].as_str() {
-                return t.to_string();
-            }
-        }
+    let mut root = fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    if let Some(t) = root["api_token"].as_str() {
+        return t.to_string();
     }
     let mut bytes = [0u8; 32];
     SysRng.try_fill_bytes(&mut bytes).expect("OS RNG unavailable");
     let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&serde_json::json!({ "api_token": token })).unwrap(),
-    )
-    .ok();
+    root["api_token"] = serde_json::Value::String(token.clone());
+    if let Ok(s) = serde_json::to_string_pretty(&root) {
+        if fs::write(&path, s).is_ok() {
+            set_private_permissions(&path);
+        }
+    }
     token
 }
+
+#[cfg(unix)]
+fn set_private_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_permissions(_path: &Path) {}
 
 // ─── Google Drive Backup commands ──────────────────────────────────────────────
 //
@@ -1883,5 +1896,66 @@ mod http_tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!called.load(Ordering::Relaxed), "ping must not trigger a notification");
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    fn temp_data_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrico-token-test-{name}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn creates_token_without_clobbering_sibling_settings() {
+        let dir = temp_data_dir("siblings");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"neon":{"host":"db.example.com"}}"#).unwrap();
+
+        let token = load_or_create_token(&dir);
+        assert!(!token.is_empty());
+
+        let root: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["neon"]["host"], "db.example.com");
+        assert_eq!(root["api_token"].as_str().unwrap(), token);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn returns_existing_token_and_leaves_file_untouched() {
+        let dir = temp_data_dir("existing");
+        let path = dir.join("settings.json");
+        let original = r#"{"api_token":"keep-me","backup":{"enabled":true}}"#;
+        fs::write(&path, original).unwrap();
+
+        let token = load_or_create_token(&dir);
+        assert_eq!(token, "keep-me");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_settings_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("permissions");
+        load_or_create_token(&dir);
+        let mode = fs::metadata(dir.join("settings.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        fs::remove_dir_all(&dir).ok();
     }
 }
