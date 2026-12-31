@@ -30,6 +30,12 @@ bun tauri dev        # starts Vite + the Tauri desktop app
   ```
 - Commit/push only when asked. End commit messages with the `Co-Authored-By` trailer.
 
+## Releases
+
+Release PR flow, see `docs/releasing.md`. Don't bump versions, tag or push release
+commits by hand. PRs are squash-merged: the PR title must be a Conventional Commit
+and needs `!` for a breaking change. New CI jobs go into `needs` of the `CI passed` job in `ci.yml`.
+
 ## Platform notes
 
 - **Data dir** (`dirs::data_dir()`): macOS `~/Library/Application Support/ferrico/ferrico.db`,

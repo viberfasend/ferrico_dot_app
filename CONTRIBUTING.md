@@ -62,7 +62,7 @@ cargo clippy --all-targets
 - **Rust** — keep `db.rs` functions pure and testable; keep commands thin. Resolve all `clippy` warnings.
 - **Tests** — new behavior should come with tests. Backend tests use in-memory SQLite (no fixtures); frontend tests use Vitest + Testing Library.
 
-## Commit messages
+## Commit messages and PR titles
 
 We follow [Conventional Commits](https://www.conventionalcommits.org/). The type prefix drives the changelog:
 
@@ -75,6 +75,8 @@ docs(readme): document the browser extension
 
 Common types: `feat`, `fix`, `perf`, `docs`, `refactor`, `test`, `chore`.
 
+Pull requests are merged with **Squash and merge** only, so the **PR title** becomes the commit on `main` and decides the next version. It must follow this format; a breaking change needs `!` in the title (`feat(db)!: new backup format`).
+
 ## Pull request process
 
 1. **Fork** the repo and create a branch from `main` (e.g. `feat/tag-colors` or `fix/import-crash`).
@@ -82,6 +84,8 @@ Common types: `feat`, `fix`, `perf`, `docs`, `refactor`, `test`, `chore`.
 3. Update documentation (README/CLAUDE.md) if behavior or setup changes.
 4. Open a pull request against `main` and fill in the template. Link any related issue.
 5. Ensure CI passes. A maintainer will review and may request changes.
+
+Releases are described in [`docs/releasing.md`](docs/releasing.md). Don't edit version numbers by hand.
 
 ## License of contributions
 

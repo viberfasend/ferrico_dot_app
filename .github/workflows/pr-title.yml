@@ -1,0 +1,60 @@
+# Checks that the pull request title is a Conventional Commit
+# (CONTRIBUTING.md, "Commit messages and PR titles").
+# Pull requests are squash-merged with the PR title as the commit title, so the
+# title is what lands on `main`; release-pr.yml derives the next version and the
+# CHANGELOG.md section from those titles (scripts/release.mjs).
+#
+# Not a required check: a release PR opened with GITHUB_TOKEN doesn't trigger it.
+#
+# Safe for pull requests from forks: `pull_request` (not
+# `pull_request_target`), no checkout, no secrets, no token permissions. The
+# title reaches the script only through an environment variable, never by
+# expression interpolation into the script.
+name: PR title
+
+on:
+  pull_request:
+    # `edited`: re-check when the title is changed.
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    name: pr title
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Title follows Conventional Commits
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # type(optional-scope)!: description
+          types='feat|fix|perf|docs|refactor|test|chore|build|ci|style|revert'
+          pattern="^(${types})(\([A-Za-z0-9][A-Za-z0-9._/-]*\))?!?: [^[:space:]].*$"
+          if [[ "$TITLE" =~ $pattern ]]; then
+            echo "PR title is a Conventional Commit: $TITLE"
+            exit 0
+          fi
+          {
+            echo "## PR title is not a Conventional Commit"
+            echo
+            echo "The title becomes the commit message on \`main\` (squash merge) and"
+            echo "decides the next version. Expected \`type(scope)!: description\`:"
+            echo
+            echo "- type: one of \`${types//|/\`, \`}\`"
+            echo "- scope (optional), e.g. \`(search)\`, \`(mobile)\`, \`(deps)\`"
+            echo "- \`!\` before the colon marks a breaking change"
+            echo "- examples: \`feat(search): add fuzzy matching\`, \`fix: keep tags on import\`"
+            echo
+            echo "See CONTRIBUTING.md, \"Commit messages and PR titles\". Edit the title;"
+            echo "this check runs again by itself."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=PR title::'$TITLE' is not 'type(scope)!: description' with type ${types//|/, } (CONTRIBUTING.md, Commit messages and PR titles)"
+          exit 1

@@ -134,12 +134,15 @@ pub fn init_schema(conn: &Connection) -> Result<(), AppError> {
          PRAGMA foreign_keys = ON;
          -- Performance pragmas. synchronous=NORMAL is safe under WAL (only risks
          -- losing the last commit on OS crash, never corruption) and removes an
-         -- fsync from every write. The rest keep temp data and the page cache in
-         -- memory and let readers mmap the file instead of syscalling per page.
+         -- fsync from every write. The rest are deliberately memory-frugal:
+         -- temp_store=DEFAULT lets sort/temp spills go to disk instead of RAM,
+         -- cache_size=-4000 caps the page cache at ~4MB instead of 16MB, and
+         -- mmap_size=0 disables mmap so the DB file does not become resident
+         -- (previously up to 128MB); rusqlite's normal read path is used.
          PRAGMA synchronous = NORMAL;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16384;
-         PRAGMA mmap_size = 134217728;
+         PRAGMA temp_store = DEFAULT;
+         PRAGMA cache_size = -4000;
+         PRAGMA mmap_size = 0;
          PRAGMA busy_timeout = 5000;
 
          CREATE TABLE IF NOT EXISTS folders (
@@ -241,6 +244,36 @@ pub fn init_schema(conn: &Connection) -> Result<(), AppError> {
         > 0;
     if !has_cover_url {
         conn.execute("ALTER TABLE bookmarks ADD COLUMN cover_url TEXT", [])?;
+    }
+
+    // Migration: negative cache for the background cover scanner.
+    // cover_checked_at records when we last fetched the page looking for a
+    // cover; cover_attempts counts those fetches, so pages without og:image
+    // get backed off instead of re-downloaded on every scan cycle.
+    let has_cover_checked_at: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('bookmarks') WHERE name='cover_checked_at'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    if !has_cover_checked_at {
+        conn.execute("ALTER TABLE bookmarks ADD COLUMN cover_checked_at INTEGER", [])?;
+    }
+    let has_cover_attempts: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('bookmarks') WHERE name='cover_attempts'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    if !has_cover_attempts {
+        conn.execute(
+            "ALTER TABLE bookmarks ADD COLUMN cover_attempts INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
     }
 
     // Migration: `purged_at` marks a bin row the user "permanently deleted".
@@ -662,6 +695,63 @@ pub fn db_get_bookmarks_paged(
 
     let items = enrich_batch(raws, conn)?;
     Ok(BookmarkPage { items, total })
+}
+
+/// One row of the AI-search index: only the fields the `ai_search` prompt needs.
+/// Kept separate from `Bookmark` so the chat payload stays small and never
+/// carries favicon/cover/feed/health fields.
+#[derive(Debug, Clone)]
+pub struct AiBookmarkIndexRow {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub description: Option<String>,
+    pub folder_name: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Capped AI-search index: the `limit` most recent live bookmarks with folder
+/// name and tag names attached. The `ai_search` command reads this from SQLite
+/// instead of receiving the whole bookmark table over IPC on every message.
+pub fn db_ai_bookmark_index(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<AiBookmarkIndexRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT b.id, b.url, b.title, b.description, f.name \
+         FROM bookmarks b LEFT JOIN folders f ON f.id = b.folder_id \
+         WHERE b.deleted_at IS NULL \
+         ORDER BY b.created_at DESC \
+         LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    let mut tags_map = get_tags_batch(conn, &ids)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, url, title, description, folder_name)| AiBookmarkIndexRow {
+            tags: tags_map
+                .remove(&id)
+                .map(|tags| tags.into_iter().map(|t| t.name).collect())
+                .unwrap_or_default(),
+            id,
+            title,
+            url,
+            description,
+            folder_name,
+        })
+        .collect())
 }
 
 /// Existing bookmarks that overlap with a candidate URL, split into an exact
@@ -1966,13 +2056,37 @@ pub fn db_update_bookmark_health_batch(
     Ok(())
 }
 
-/// Returns (id, url) pairs for bookmarks that have no cover image yet.
+/// Max cover-scan attempts before a bookmark is permanently excluded from the
+/// scanner (negative cache — the page most likely has no og:image).
+const MAX_COVER_ATTEMPTS: i64 = 5;
+/// Backoff window between cover scans of the same bookmark grows with the
+/// number of failed attempts: max(MIN_COVER_BACKOFF_SECS, attempts * SECS_PER_ATTEMPT).
+const MIN_COVER_BACKOFF_SECS: i64 = 3600;
+const COVER_BACKOFF_SECS_PER_ATTEMPT: i64 = 86400;
+
+/// Returns (id, url) pairs for bookmarks that have no cover image yet and are
+/// due for a (re-)scan: never scanned, or last scan outside a backoff window
+/// that grows with attempts, and below the attempt cap.
 pub fn db_get_bookmarks_without_cover(conn: &Connection) -> Result<Vec<(String, String)>, AppError> {
+    let ts = now();
     let mut stmt = conn.prepare(
-        "SELECT id, url FROM bookmarks WHERE deleted_at IS NULL AND cover_url IS NULL ORDER BY created_at DESC",
+        "SELECT id, url FROM bookmarks \
+         WHERE deleted_at IS NULL AND cover_url IS NULL \
+           AND cover_attempts < ?2 \
+           AND (cover_checked_at IS NULL \
+                OR cover_checked_at <= ?1 - MAX(?3, cover_attempts * ?4)) \
+         ORDER BY created_at DESC",
     )?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .query_map(
+            params![
+                ts,
+                MAX_COVER_ATTEMPTS,
+                MIN_COVER_BACKOFF_SECS,
+                COVER_BACKOFF_SECS_PER_ATTEMPT
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -1981,6 +2095,23 @@ pub fn db_update_cover_url(conn: &Connection, id: &str, cover_url: &str) -> Resu
     conn.execute(
         "UPDATE bookmarks SET cover_url = ?1 WHERE id = ?2",
         params![cover_url, id],
+    )?;
+    Ok(())
+}
+
+/// Records the outcome of one cover scan: stamps cover_checked_at, increments
+/// cover_attempts, and stores the cover when one was found. Must be called for
+/// EVERY scanned bookmark (success or failure) so failures get backed off.
+pub fn db_update_cover_check(
+    conn: &Connection,
+    id: &str,
+    cover_url: Option<&str>,
+) -> Result<(), AppError> {
+    let ts = now();
+    conn.execute(
+        "UPDATE bookmarks SET cover_checked_at = ?1, cover_attempts = cover_attempts + 1, \
+         cover_url = COALESCE(?2, cover_url) WHERE id = ?3",
+        params![ts, cover_url, id],
     )?;
     Ok(())
 }
@@ -2065,6 +2196,54 @@ mod tests {
         assert_eq!(b.title, "Example");
         assert!(b.tags.is_empty());
         assert!(b.created_at > 0);
+    }
+
+    #[test]
+    fn ai_bookmark_index_caps_orders_and_enriches() {
+        let conn = mem();
+        let folder = mk_folder(&conn, "Dev");
+        let tag = mk_tag(&conn, "rust");
+
+        let old = mk_bookmark(&conn, "https://old.example.com", "Old");
+        conn.execute("UPDATE bookmarks SET created_at = 1 WHERE id = ?1", params![old.id])
+            .unwrap();
+        let tagged = db_add_bookmark(
+            &conn,
+            CreateBookmarkInput {
+                url: "https://rust-lang.org".to_string(),
+                title: "Rust".to_string(),
+                description: Some("A systems language".to_string()),
+                favicon_url: None,
+                feed_url: None,
+                folder_id: Some(folder.id.clone()),
+                tag_ids: Some(vec![tag.id.clone()]),
+            },
+        )
+        .unwrap();
+        conn.execute("UPDATE bookmarks SET created_at = 2 WHERE id = ?1", params![tagged.id])
+            .unwrap();
+        let deleted = mk_bookmark(&conn, "https://gone.example.com", "Gone");
+        conn.execute(
+            "UPDATE bookmarks SET created_at = 3 WHERE id = ?1",
+            params![deleted.id],
+        )
+        .unwrap();
+        db_delete_bookmark(&conn, &deleted.id).unwrap();
+
+        // The cap applies in SQL: only the newest live bookmark survives.
+        let index = db_ai_bookmark_index(&conn, 1).unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(index[0].id, tagged.id);
+
+        let index = db_ai_bookmark_index(&conn, 400).unwrap();
+        assert_eq!(index.len(), 2, "soft-deleted bookmark must be excluded");
+        assert_eq!(index[0].id, tagged.id, "ordered by created_at DESC");
+        assert_eq!(index[1].id, old.id);
+        assert_eq!(index[0].folder_name.as_deref(), Some("Dev"));
+        assert_eq!(index[0].tags, vec!["rust".to_string()]);
+        assert_eq!(index[0].description.as_deref(), Some("A systems language"));
+        assert_eq!(index[1].folder_name, None);
+        assert!(index[1].tags.is_empty());
     }
 
     #[test]
@@ -4248,5 +4427,101 @@ mod tests {
         assert!(!dirty_set(&conn).is_empty());
         db_clear_all_data(&conn).unwrap();
         assert!(dirty_set(&conn).is_empty());
+    }
+
+    // ── Cover scanner backoff ─────────────────────────────────────────────────
+
+    #[test]
+    fn migration_adds_cover_check_columns_with_defaults() {
+        let conn = mem();
+        let cols: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('bookmarks')")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(cols.contains(&"cover_checked_at".to_string()));
+        assert!(cols.contains(&"cover_attempts".to_string()));
+
+        // New rows start unchecked with zero attempts.
+        let b = mk_bookmark(&conn, "https://example.com", "Example");
+        let (checked, attempts): (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT cover_checked_at, cover_attempts FROM bookmarks WHERE id = ?1",
+                params![b.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(checked, None);
+        assert_eq!(attempts, 0);
+    }
+
+    #[test]
+    fn cover_scan_query_respects_backoff_and_attempt_cap() {
+        let conn = mem();
+        let ts = now();
+        let fresh = mk_bookmark(&conn, "https://fresh.com", "fresh"); // never checked
+        let recent = mk_bookmark(&conn, "https://recent.com", "recent"); // checked just now
+        let stale = mk_bookmark(&conn, "https://stale.com", "stale"); // checked > backoff ago
+        let exhausted = mk_bookmark(&conn, "https://exhausted.com", "exhausted"); // cap reached
+        let growing = mk_bookmark(&conn, "https://growing.com", "growing"); // window grew past last check
+
+        let set_check = |conn: &Connection, id: &str, checked_at: i64, attempts: i64| {
+            conn.execute(
+                "UPDATE bookmarks SET cover_checked_at = ?1, cover_attempts = ?2 WHERE id = ?3",
+                params![checked_at, attempts, id],
+            )
+            .unwrap();
+        };
+        set_check(&conn, &recent.id, ts, 1); // window = max(3600, 1*86400) = 1d
+        set_check(&conn, &stale.id, ts - 90_000, 1); // 90_000s ago > 86_400s window
+        set_check(&conn, &exhausted.id, ts - 10 * 86_400, MAX_COVER_ATTEMPTS);
+        set_check(&conn, &growing.id, ts - 86_400, 2); // window = 2d > 1d since check
+
+        let due = db_get_bookmarks_without_cover(&conn).unwrap();
+        let ids: Vec<&str> = due.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(ids.contains(&fresh.id.as_str()), "never-checked is due");
+        assert!(ids.contains(&stale.id.as_str()), "outside backoff window is due");
+        assert!(!ids.contains(&recent.id.as_str()), "inside backoff window is skipped");
+        assert!(
+            !ids.contains(&growing.id.as_str()),
+            "window grows with attempts"
+        );
+        assert!(
+            !ids.contains(&exhausted.id.as_str()),
+            "attempt cap is skipped"
+        );
+    }
+
+    #[test]
+    fn update_cover_check_stamps_attempts_and_optional_cover() {
+        let conn = mem();
+        let b = mk_bookmark(&conn, "https://example.com", "Example");
+        let read = |conn: &Connection, id: &str| {
+            conn.query_row(
+                "SELECT cover_checked_at, cover_attempts, cover_url FROM bookmarks WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)),
+            )
+            .unwrap()
+        };
+
+        // Failure: stamps checked_at, bumps attempts, leaves cover NULL.
+        db_update_cover_check(&conn, &b.id, None).unwrap();
+        let (checked, attempts, cover) = read(&conn, &b.id);
+        assert!(checked.is_some());
+        assert_eq!(attempts, 1);
+        assert_eq!(cover, None);
+
+        // Success: sets cover_url and bumps attempts again.
+        db_update_cover_check(&conn, &b.id, Some("https://example.com/og.png")).unwrap();
+        let (checked2, attempts2, cover2) = read(&conn, &b.id);
+        assert_eq!(attempts2, 2);
+        assert!(checked2.unwrap() >= checked.unwrap());
+        assert_eq!(cover2.as_deref(), Some("https://example.com/og.png"));
+
+        // With a cover set, the bookmark no longer shows up as coverless.
+        assert!(db_get_bookmarks_without_cover(&conn).unwrap().is_empty());
     }
 }

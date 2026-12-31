@@ -165,9 +165,9 @@ bun run test
 cd src-tauri && cargo test
 ```
 
-The Rust test suite lives alongside the code it covers (`db.rs`, `io.rs`, `merge.rs`, `gdrive.rs`, …) and runs against in-memory SQLite — CRUD, cascade deletes, validation, search, sync merge, and error types. CI runs both suites plus a type-check on every push and pull request.
+The Rust test suite lives alongside the code it covers (`db.rs`, `io.rs`, `merge.rs`, `gdrive.rs`, …) and runs against in-memory SQLite — CRUD, cascade deletes, validation, search, sync merge, and error types. CI runs both suites plus a type-check on every pull request and on pushes to `main`.
 
-The Android build is **not** part of per-commit CI — a cross-compile plus a Gradle run costs ~12 minutes, which is too much per commit. It runs on release tags (so every release gets an APK) and on demand via the **Android build** workflow, which can target any branch.
+The Android build is **not** part of per-commit CI — a cross-compile plus a Gradle run costs ~12 minutes, which is too much per commit. It runs as part of every release (so every release gets an APK) and on demand via the **Android build** workflow, which can target any branch.
 
 ### Project structure
 
@@ -193,6 +193,10 @@ ferrico/
 ├─ extension/            # Browser extension (Manifest V3)
 └─ .github/workflows/    # CI, Android, release, and PR-report pipelines
 ```
+
+## Releases
+
+A maintainer starts the **Release PR** workflow and merges the pull request it opens. See [`docs/releasing.md`](docs/releasing.md).
 
 ## Contributing
 

@@ -167,6 +167,29 @@ function listCacheKey(selection: Selection, search: string): string {
   return `${base}|${search}`
 }
 
+// Max entries kept in the list cache. A Map iterates in insertion order, so
+// deleting the first key evicts the least-recently-used view.
+const LIST_CACHE_MAX_ENTRIES = 8
+
+// Insert into the list cache with LRU eviction (see #127). Keys with a
+// non-empty search are never cached: every debounced keystroke would
+// otherwise add a full page entry that is rarely revisited.
+export function setListCacheEntry<T>(
+  cache: Map<string, T>,
+  key: string,
+  entry: T,
+  search: string,
+): void {
+  if (search !== '') return
+  if (cache.has(key)) cache.delete(key) // re-insert below to mark most-recently-used
+  cache.set(key, entry)
+  while (cache.size > LIST_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+}
+
 // Created once: Intl.Collator is far faster than String.localeCompare called
 // per comparison when sorting thousands of rows by title or domain.
 const collator = new Intl.Collator()
@@ -218,9 +241,20 @@ export default function App() {
   useEffect(() => { setAiFilter(null) }, [selection, search])
 
   // Per-view list cache: the first page of the last fetch per selection+search
-  // key, cleared on any mutation (see refresh) so it never serves stale rows
-  // across edits. Only page 1 is cached — deeper pages reload on demand.
+  // key, bounded to LIST_CACHE_MAX_ENTRIES via LRU eviction (see
+  // setListCacheEntry) and cleared on any mutation (see refresh) so it never
+  // serves stale rows across edits. Only page 1 is cached — deeper pages reload
+  // on demand.
   const listCache = useRef<Map<string, BookmarksPage>>(new Map())
+
+  // Identifies the page-1 result the visible list is built on. Bumped when a
+  // load starts and again when its page 1 lands, so a response that belongs to
+  // an earlier view (or to rows that were since replaced) is dropped instead of
+  // overwriting or being appended to the current list.
+  const listEpoch = useRef(0)
+  // Cache key of the view whose rows are on screen. It lags behind the selection
+  // until that view's page 1 arrives; no further pages are fetched meanwhile.
+  const shownKey = useRef<string | null>(null)
 
   // Fetch only the visible list. This is the navigation hot path — a single
   // IPC call (and a single DB-mutex lock) so clicking a folder/tag/view paints
@@ -230,27 +264,28 @@ export default function App() {
   // appended by loadMore as the virtualized list scrolls near its end.
   const loadBookmarks = useCallback(async () => {
     const key = listCacheKey(selection, search)
+    const epoch = ++listEpoch.current
     // Paint this view's last-known first page instantly, then refetch and
     // reconcile — re-visiting a folder/tag/view feels immediate instead of
     // waiting on IPC.
     const cached = listCache.current.get(key)
     if (cached) {
+      shownKey.current = key
       setBookmarks(cached.items)
       setBookmarksTotal(cached.total)
     }
     try {
       const isBin = selection.type === 'bin'
       const isBroken = selection.type === 'broken'
+      let page: BookmarksPage
       if (isBin || isBroken) {
         // Bin/broken views are small and unpaginated — one shot, as before.
         const b = await (isBin
           ? invoke<Bookmark[]>('get_bin_bookmarks')
           : invoke<Bookmark[]>('get_broken_bookmarks'))
-        listCache.current.set(key, { items: b, total: b.length })
-        setBookmarks(b)
-        setBookmarksTotal(b.length)
+        page = { items: b, total: b.length }
       } else {
-        const page = await invoke<BookmarksPage>('get_bookmarks', {
+        page = await invoke<BookmarksPage>('get_bookmarks', {
           folderId: selection.type === 'folder' ? selection.id : null,
           tagId: selection.type === 'tag' ? selection.id : null,
           search: search || null,
@@ -258,12 +293,16 @@ export default function App() {
           limit: BOOKMARKS_PAGE_SIZE,
           offset: 0,
         })
-        listCache.current.set(key, page)
-        setBookmarks(page.items)
-        setBookmarksTotal(page.total)
       }
+      if (listEpoch.current !== epoch) return
+      listEpoch.current++
+      shownKey.current = key
+      setListCacheEntry(listCache.current, key, page, search)
+      setBookmarks(page.items)
+      setBookmarksTotal(page.total)
       setError(null)
     } catch (e) {
+      if (listEpoch.current !== epoch) return
       setError(extractErrorMessage(e))
       // Ensure we exit the loading state even on error
       setBookmarks((prev) => prev ?? [])
@@ -272,14 +311,16 @@ export default function App() {
 
   // Append the next page of the current view. Triggered by the virtualized
   // list/grid when the last visible row comes within a few rows of the loaded
-  // items; guarded so only one page fetch is in flight at a time. Depends on
-  // the list state so the offset is always the current loaded length.
-  const loadingMoreRef = useRef(false)
+  // items; guarded so only one page fetch per list epoch is in flight at a time.
+  // Depends on the list state so the offset is always the current loaded length.
+  const loadingMoreEpoch = useRef<number | null>(null)
   const loadMore = useCallback(async () => {
     if (selection.type === 'bin' || selection.type === 'broken') return
-    if (!bookmarks || loadingMoreRef.current) return
+    if (shownKey.current !== listCacheKey(selection, search)) return
+    const epoch = listEpoch.current
+    if (!bookmarks || loadingMoreEpoch.current === epoch) return
     if (bookmarks.length >= bookmarksTotal) return
-    loadingMoreRef.current = true
+    loadingMoreEpoch.current = epoch
     try {
       const page = await invoke<BookmarksPage>('get_bookmarks', {
         folderId: selection.type === 'folder' ? selection.id : null,
@@ -289,12 +330,13 @@ export default function App() {
         limit: BOOKMARKS_PAGE_SIZE,
         offset: bookmarks.length,
       })
+      if (listEpoch.current !== epoch) return
       setBookmarks((prev) => [...(prev ?? []), ...page.items])
       setBookmarksTotal(page.total)
     } catch (e) {
-      setError(extractErrorMessage(e))
+      if (listEpoch.current === epoch) setError(extractErrorMessage(e))
     } finally {
-      loadingMoreRef.current = false
+      if (loadingMoreEpoch.current === epoch) loadingMoreEpoch.current = null
     }
   }, [selection, search, bookmarks, bookmarksTotal])
 
@@ -448,6 +490,13 @@ export default function App() {
       default: return arr
     }
   }, [bookmarks, sortKey, search, aiFilter])
+
+  // ai_search picks from an index the backend reads itself, so its matches may
+  // all sit on pages that aren't loaded yet. The empty list can't scroll to ask
+  // for more, so keep paging until a match shows up or the scope is exhausted.
+  useEffect(() => {
+    if (aiFilter?.size && sortedBookmarks?.length === 0) loadMore()
+  }, [aiFilter, sortedBookmarks, loadMore])
 
   const handleAddBookmark = useCallback(async (data: {
     url: string; title: string; description: string
@@ -1113,10 +1162,8 @@ export default function App() {
         </main>
       </div>
 
-      {aiChatOpen && bookmarks && (
+      {aiChatOpen && (
         <AiChatPanel
-          allBookmarks={bookmarks}
-          folders={folders}
           onResults={(ids) => setAiFilter(new Set(ids))}
           onClose={() => setAiChatOpen(false)}
         />

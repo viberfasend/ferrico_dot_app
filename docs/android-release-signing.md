@@ -44,8 +44,9 @@ runner (and every release) had a different signature. Closes the loop on #74.
    gh secret set ANDROID_KEY_PASSWORD        # key password (often = store password)
    ```
 
-The release job fails loudly if any secret is missing — an unsigned release APK
-would only produce confusing "app not installed" errors for users.
+The `android` job fails loudly if any secret is missing, and then nothing is
+released — an unsigned release APK would only produce confusing "app not
+installed" errors for users.
 
 ## Local release builds
 

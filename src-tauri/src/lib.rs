@@ -20,7 +20,7 @@ use db::{
     Bookmark, BookmarkPage, CreateBookmarkInput, Folder, ImportResult, ImportRowInput,
     InboxSortAssignment, InboxSortResult, SidebarData, Tag,
     db_add_bookmark, db_add_folder, db_add_tag,
-    db_apply_inbox_sort, db_clear_all_data,
+    db_ai_bookmark_index, db_apply_inbox_sort, db_clear_all_data,
     db_delete_bookmark, db_delete_bookmarks, db_delete_folder, db_delete_tag,
     db_empty_bin, db_get_bin_bookmarks, db_get_bin_count,
     db_get_broken_bookmarks, db_get_broken_count,
@@ -31,7 +31,7 @@ use db::{
     db_related_tags, db_lookup_by_url,
     db_find_duplicate_bookmarks, db_merge_bookmark_duplicates,
     db_update_bookmark_health_batch,
-    db_get_bookmarks_without_cover, db_update_cover_url,
+    db_get_bookmarks_without_cover, db_update_cover_check, db_update_cover_url,
     now, open_db,
 };
 use error::AppError;
@@ -563,16 +563,6 @@ fn import_bookmarks(
 
 // ─── AI Chat Search ───────────────────────────────────────────────────────────
 
-#[derive(serde::Deserialize)]
-struct AiSearchBookmark {
-    id: String,
-    title: String,
-    url: String,
-    description: Option<String>,
-    tags: Vec<String>,
-    folder_name: Option<String>,
-}
-
 #[derive(serde::Serialize)]
 struct AiSearchResponse {
     reply: String,
@@ -597,11 +587,22 @@ fn domain_of(url: &str) -> &str {
     s.split('/').next().unwrap_or(s)
 }
 
+/// Cap on the bookmark index sent to the model, to stay within context limits.
+const AI_SEARCH_INDEX_LIMIT: usize = 400;
+
 #[tauri::command]
 async fn ai_search(
     query: String,
-    bookmarks: Vec<AiSearchBookmark>,
+    state: State<'_, AppState>,
 ) -> Result<AiSearchResponse, AppError> {
+    // Read a capped index from SQLite instead of shipping the whole bookmark
+    // table over IPC on every chat message. The lock is dropped before the
+    // first `.await` so the CLI call never holds the DB mutex.
+    let bookmarks = {
+        let db = lock_db!(state);
+        db_ai_bookmark_index(&db, AI_SEARCH_INDEX_LIMIT)?
+    };
+
     if bookmarks.is_empty() {
         return Ok(AiSearchResponse {
             reply: "No bookmarks to search through.".to_string(),
@@ -609,11 +610,9 @@ async fn ai_search(
         });
     }
 
-    // Compact format: index|id|title|domain|tags  — ~60 chars/line avg
-    // Cap at 400 bookmarks to stay within context limits
+    // Compact format: index|id|title|domain|folder|tags|desc — ~60 chars/line avg
     let bookmark_list: String = bookmarks
         .iter()
-        .take(400)
         .enumerate()
         .map(|(i, b)| {
             let title = truncate(b.title.trim(), 60);
@@ -896,6 +895,15 @@ async fn background_cover_scanner(db: Arc<Mutex<Connection>>, app: AppHandle) {
     };
 
     loop {
+        // Don't scan while the main window is hidden — nothing on screen shows
+        // the covers, and the fetches would only burn bandwidth.
+        if let Some(window) = app.get_webview_window("main") {
+            if !window.is_visible().unwrap_or(true) {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                continue;
+            }
+        }
+
         let bookmarks = {
             match db.lock() {
                 Ok(conn) => db_get_bookmarks_without_cover(&conn).unwrap_or_default(),
@@ -904,10 +912,13 @@ async fn background_cover_scanner(db: Arc<Mutex<Connection>>, app: AppHandle) {
         };
 
         for (id, url) in bookmarks {
-            if let Some(cover_url) = og_image::fetch_og_image(&client, &url).await {
-                if let Ok(conn) = db.lock() {
-                    let _ = db_update_cover_url(&conn, &id, &cover_url);
-                }
+            let cover = og_image::fetch_og_image(&client, &url).await;
+            if let Ok(conn) = db.lock() {
+                // Record EVERY attempt (success or failure) so pages without
+                // og:image get backed off instead of re-downloaded each cycle.
+                let _ = db_update_cover_check(&conn, &id, cover.as_deref());
+            }
+            if let Some(cover_url) = cover {
                 app.emit("cover-updated", serde_json::json!({
                     "id": id,
                     "cover_url": cover_url,
@@ -925,23 +936,36 @@ async fn background_cover_scanner(db: Arc<Mutex<Connection>>, app: AppHandle) {
 
 fn load_or_create_token(data_dir: &Path) -> String {
     let path = data_dir.join("settings.json");
-    if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(t) = v["api_token"].as_str() {
-                return t.to_string();
-            }
-        }
+    let mut root = fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    if let Some(t) = root["api_token"].as_str() {
+        return t.to_string();
     }
     let mut bytes = [0u8; 32];
     SysRng.try_fill_bytes(&mut bytes).expect("OS RNG unavailable");
     let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&serde_json::json!({ "api_token": token })).unwrap(),
-    )
-    .ok();
+    root["api_token"] = serde_json::Value::String(token.clone());
+    if let Ok(s) = serde_json::to_string_pretty(&root) {
+        if fs::write(&path, s).is_ok() {
+            set_private_permissions(&path);
+        }
+    }
     token
 }
+
+#[cfg(unix)]
+fn set_private_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_permissions(_path: &Path) {}
 
 // ─── Google Drive Backup commands ──────────────────────────────────────────────
 //
@@ -1450,10 +1474,12 @@ async fn scan_cover_images(
     {
         let db = lock_db!(state);
         for (id, cover_url) in &results {
-            if let Some(url) = cover_url {
-                db_update_cover_url(&db, id, url)?;
+            if cover_url.is_some() {
                 found += 1;
             }
+            // Record every scanned bookmark (success or failure) so the
+            // negative cache stays consistent with the background scanner.
+            db_update_cover_check(&db, id, cover_url.as_deref())?;
         }
     }
 
@@ -1874,5 +1900,66 @@ mod http_tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!called.load(Ordering::Relaxed), "ping must not trigger a notification");
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    fn temp_data_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrico-token-test-{name}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn creates_token_without_clobbering_sibling_settings() {
+        let dir = temp_data_dir("siblings");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"neon":{"host":"db.example.com"}}"#).unwrap();
+
+        let token = load_or_create_token(&dir);
+        assert!(!token.is_empty());
+
+        let root: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["neon"]["host"], "db.example.com");
+        assert_eq!(root["api_token"].as_str().unwrap(), token);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn returns_existing_token_and_leaves_file_untouched() {
+        let dir = temp_data_dir("existing");
+        let path = dir.join("settings.json");
+        let original = r#"{"api_token":"keep-me","backup":{"enabled":true}}"#;
+        fs::write(&path, original).unwrap();
+
+        let token = load_or_create_token(&dir);
+        assert_eq!(token, "keep-me");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_settings_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("permissions");
+        load_or_create_token(&dir);
+        let mode = fs::metadata(dir.join("settings.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        fs::remove_dir_all(&dir).ok();
     }
 }
