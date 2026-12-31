@@ -125,12 +125,13 @@ jobs:
           # Copy every release artifact produced by `tauri build` into a flat dir.
           # Covers Linux (deb/rpm/AppImage), Windows (msi/exe), macOS (dmg/app.tar.gz/sig),
           # and the Tauri updater signature files.
+          # No plain '*.tar.gz': control.tar.gz and data.tar.gz are leftovers of the .deb.
           find src-tauri/target -type d -name bundle | while read -r d; do
             find "$d" -type f \( \
               -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \
               -o -name '*.msi' -o -name '*.exe' \
               -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \
-              -o -name '*.tar.gz' -o -name '*.zip' -o -name '*.sig' \
+              -o -name '*.zip' -o -name '*.sig' \
             \) -exec cp -v {} staged-artifacts/ \;
           done
           echo "--- staged artifacts ---"
@@ -145,7 +146,8 @@ jobs:
           name: binaries-${{ matrix.artifact-name }}
           path: staged-artifacts/*
           if-no-files-found: error
-          retention-days: 1
+          # As long as an approval may take. The release job needs these files.
+          retention-days: 30
 
   # Android is its own job rather than a matrix entry: it needs a JDK, the
   # Android SDK/NDK and cross-compilation targets, none of which the desktop
@@ -267,7 +269,7 @@ jobs:
           name: binaries-android
           path: staged-artifacts/*
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
 
   # The only job that can write. It waits for approval in the `release`
   # environment. The tag is created by publishing the release, so a failed run
