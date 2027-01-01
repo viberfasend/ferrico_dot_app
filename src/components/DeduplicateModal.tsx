@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import type { Bookmark } from '../types'
 import { IconClose, IconSparkles, IconCheck, IconLayers } from './icons'
+import { useEscapeToClose } from './useEscapeToClose'
 
 const BATCH_SIZE = 20
 
@@ -165,6 +166,8 @@ export function DeduplicateModal({ onClose, onDone }: DeduplicateModalProps) {
       setStep('review')
     }
   }
+
+  useEscapeToClose(onClose, step !== 'merging')
 
   const stepTitle: Record<Step, string> = {
     scanning: 'Find Duplicates',

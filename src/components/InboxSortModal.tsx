@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import type { Bookmark, Folder } from '../types'
 import { IconClose, IconSparkles } from './icons'
+import { useEscapeToClose } from './useEscapeToClose'
 
 interface SortSuggestion {
   bookmark_id: string
@@ -117,6 +118,8 @@ export function InboxSortModal({ bookmarks, folders, onClose, onDone }: InboxSor
   const acceptedCount = assignments.filter((a) => a.accepted && a.folder_name.trim()).length
   const allAccepted = assignments.length > 0 && assignments.every((a) => a.accepted)
   const noneAccepted = assignments.every((a) => !a.accepted)
+
+  useEscapeToClose(onClose, step !== 'applying')
 
   const stepTitle: Record<Step, string> = {
     analyzing: 'AI Sorting',

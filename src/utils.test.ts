@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { domainOf, initials, extractErrorMessage, formatDate, duckduckgoFavicon } from './utils'
+import { domainOf, initials, extractErrorMessage, formatDate, duckduckgoFavicon, isWithinFolder } from './utils'
+import { makeFolder } from './test-utils'
 
 describe('duckduckgoFavicon', () => {
   it('returns favicon url for valid url', () => {
@@ -80,5 +81,29 @@ describe('formatDate', () => {
     const result = formatDate(oldTs)
     // Should contain month abbreviation and day
     expect(result).toMatch(/Jun|Jul/)
+  })
+})
+
+describe('isWithinFolder', () => {
+  const folders = [
+    makeFolder({ id: 'work' }),
+    makeFolder({ id: 'projects', parent_id: 'work' }),
+    makeFolder({ id: 'ferrico', parent_id: 'projects' }),
+    makeFolder({ id: 'recipes' }),
+  ]
+
+  it('matches the folder itself and any depth below it', () => {
+    expect(isWithinFolder(folders, 'work', 'work')).toBe(true)
+    expect(isWithinFolder(folders, 'ferrico', 'work')).toBe(true)
+  })
+
+  it('does not match siblings or ancestors', () => {
+    expect(isWithinFolder(folders, 'recipes', 'work')).toBe(false)
+    expect(isWithinFolder(folders, 'work', 'projects')).toBe(false)
+  })
+
+  it('ends on a parent cycle', () => {
+    const cycle = [makeFolder({ id: 'a', parent_id: 'b' }), makeFolder({ id: 'b', parent_id: 'a' })]
+    expect(isWithinFolder(cycle, 'a', 'x')).toBe(false)
   })
 })

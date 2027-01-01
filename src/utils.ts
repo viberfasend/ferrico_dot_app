@@ -1,3 +1,5 @@
+import type { Folder } from './types'
+
 export function duckduckgoFavicon(url: string): string {
   try {
     const { hostname } = new URL(url)
@@ -34,4 +36,17 @@ export function extractErrorMessage(e: unknown): string {
   if (e && typeof e === 'object' && 'message' in e)
     return String((e as { message: unknown }).message)
   return String(e)
+}
+
+/** Whether `folderId` is `ancestorId` itself or nested anywhere below it. */
+export function isWithinFolder(folders: Folder[], folderId: string, ancestorId: string): boolean {
+  const parents = new Map(folders.map((f) => [f.id, f.parent_id]))
+  const seen = new Set<string>()
+  let current: string | null | undefined = folderId
+  while (current && !seen.has(current)) {
+    if (current === ancestorId) return true
+    seen.add(current)
+    current = parents.get(current)
+  }
+  return false
 }

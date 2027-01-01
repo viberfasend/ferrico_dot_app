@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { subscribeToBookmarkAdded, subscribeToHealthCheckProgress, subscribeToCoverUpdated, subscribeToBackupSync, type UnlistenFn } from './events'
 import type { Bookmark, BookmarksPage, Folder, Tag, Selection, ViewMode, SortKey, SidebarData } from './types'
-import { extractErrorMessage, duckduckgoFavicon, domainOf } from './utils'
+import { extractErrorMessage, duckduckgoFavicon, domainOf, isWithinFolder } from './utils'
 import { ContextMenu, type CtxMenuState } from './components/ContextMenu'
 import { BookmarkList } from './components/BookmarkList'
 import { BookmarkGrid } from './components/BookmarkGrid'
@@ -544,12 +544,13 @@ export default function App() {
   const handleDeleteFolder = useCallback(async (id: string) => {
     try {
       await invoke('delete_folder', { id })
-      if (selection.type === 'folder' && selection.id === id) setSelection({ type: 'all' })
+      // Deleting a folder deletes its subfolders too.
+      if (selection.type === 'folder' && isWithinFolder(folders, selection.id, id)) setSelection({ type: 'all' })
       refresh()
     } catch (e) {
       setError(extractErrorMessage(e))
     }
-  }, [refresh, selection])
+  }, [refresh, selection, folders])
 
   const handleAddTag = useCallback(async (name: string, color: string) => {
     try {
