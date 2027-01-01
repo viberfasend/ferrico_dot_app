@@ -15,6 +15,7 @@
     "moduleResolution": "bundler",
     "resolveJsonModule": true
   },
-  "include": ["src"],
+  "include": ["src", "bombadil"],
+  "exclude": ["bombadil/vite.config.ts"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

@@ -1,46 +1,24 @@
 /**
  * Bombadil property-based specification for the Ferrico desktop frontend.
+ * See ./README.md for how to run it and what it cannot cover.
  *
- * Run against the Bombadil build of the app (fake Tauri backend installed —
- * see ./tauri-mock.ts and ./vite.config.ts):
+ * Extractors and custom-action handlers are serialized and run inside the page,
+ * so they must be self-contained: no module-scope variables, imports or helpers.
+ * Property thunks run on the Bombadil side and read `cell.current`.
  *
- *   bun run build:bombadil
- *   bun run preview:bombadil          # serves dist/bombadil on :4173
- *   bun run test:bombadil             # in a second terminal
+ * Deadlines are short on purpose. Bombadil takes about 20 actions per second, so
+ * within a few seconds some unrelated click hides almost any broken state.
  *
- * The properties below map the invariants covered by the vitest suite
- * (the *.test.ts files in src) to state-based rules that hold after *every*
- * action Bombadil takes, instead of after one scripted scenario:
- *
- *   - "the app never crashes"            → the re-exported default properties
- *   - "modals can always be closed"      → overlaysAreClosable, escapeClosesOverlays
- *   - "bookmark data is never lost"      → addedBookmarksPersist
- *   - "search behaves consistently"      → searchClearButtonMatchesInput, escapeClearsSearchField
- *   - "navigation state is consistent"   → sidebarSelectionMatchesHeading
- *   - "loading states eventually resolve"→ loadingEventuallyResolves
- *   - "validation prevents bad submits"  → invalidFormIsNotSubmitted
- *   - "keyboard shortcuts work"          → newBookmarkShortcutOpensDialog (+ Escape above)
- *   - "tag operations are idempotent"    → tagNamesAreUnique
- *
- * IMPORTANT — execution model: extractor functions and custom-action handlers
- * are serialized and executed inside the page, so they must be fully
- * self-contained: no references to module-scope variables, imports or helpers.
- * Everything they need is inlined in the function body. Property thunks
- * (the callbacks passed to always/eventually) run on the Bombadil side and
- * read extracted values through `cell.current`.
+ * Several properties compare the UI with the fake backend's database, which it
+ * keeps in localStorage (DB_KEY in ./fake-backend.ts).
  */
-import { always, eventually } from "@antithesishq/bombadil";
-import {
-  actions,
-  extract,
-  registerCustomAction,
-  weighted,
-  type State,
-} from "@antithesishq/bombadil/browser";
+import { always, eventually, next } from "@antithesishq/bombadil";
+import { isAction } from "@antithesishq/bombadil/actions";
+import { actions, extract, registerCustomAction, weighted, type State } from "@antithesishq/bombadil/browser";
 import { defaultActions } from "@antithesishq/bombadil/browser/defaults";
+import { clicks } from "@antithesishq/bombadil/browser/defaults/actions";
 
-// ── Default properties: no uncaught exceptions, no unhandled rejections,
-// ── no console errors, no HTTP error responses.
+// By name, not `export *`: that would also export the unweighted defaultActions.
 export {
   noConsoleErrors,
   noHttpErrorCodes,
@@ -48,371 +26,322 @@ export {
   noUnhandledPromiseRejections,
 } from "@antithesishq/bombadil/browser/defaults/properties";
 
-// ─── Extractors (run inside the page on every captured state) ────────────────
+const KEY = { enter: 13, escape: 27, tab: 9, backspace: 8, f: 70, n: 78 };
 
-type Overlay = { key: string | null; closable: boolean };
+// ─── Extractors ──────────────────────────────────────────────────────────────
 
-/** The currently open modal overlay, if any: ModalShell dialogs (role=dialog)
- *  and the full-screen settings pages (which expose a "Back" button instead). */
-const overlay = extract((state: State): Overlay => {
+/** The open dialog or settings page, if any. */
+const overlay = extract((state: State) => {
   const doc = state.document;
   const dialog = doc.querySelector('[role="dialog"]');
   if (dialog) {
-    const title = dialog.querySelector('[id^="modal-title-"]')?.textContent ?? "?";
-    return {
-      key: `dialog:${title}`,
-      closable: dialog.querySelector('[aria-label="Close dialog"]') !== null,
-    };
+    const title = dialog.querySelector('[id^="modal-title-"]')?.textContent ?? dialog.getAttribute("aria-label") ?? "?";
+    return { kind: "dialog", title, closable: dialog.querySelector('[aria-label="Close dialog"]') !== null };
   }
   if (doc.querySelector('[aria-label="Back"]')) {
     const crumb = doc.querySelector('nav[aria-label="Settings breadcrumb"]')?.textContent ?? "?";
-    return { key: `settings:${crumb}`, closable: true };
+    return { kind: "settings", title: crumb, closable: true };
   }
-  return { key: null, closable: true };
+  return { kind: "none", title: "", closable: true };
 });
 
-type Shell = {
-  heading: string;
-  currentLabel: string;
-  currentText: string;
-  loading: boolean;
-  searchValue: string;
-  clearSearchPresent: boolean;
-  listPressed: boolean;
-  gridPressed: boolean;
-};
-
-/** Headline state of the app shell: view title, sidebar selection marker,
- *  loading skeleton, search field, and view-mode toggle. */
-const shell = extract((state: State): Shell => {
+/** The view title, the sidebar row marked as current, and the search field. */
+const shell = extract((state: State) => {
   const doc = state.document;
-  const current = doc.querySelector("[aria-current='page']");
-  const searchInput = doc.querySelector("input[aria-label='Search bookmarks']") as HTMLInputElement | null;
+  const current = doc.querySelector("nav[aria-label='Library navigation'] [aria-current='page']");
+  const search = doc.querySelector("input[aria-label='Search bookmarks']") as HTMLInputElement | null;
   return {
     heading: doc.querySelector("h1")?.textContent ?? "",
-    currentLabel: current?.getAttribute("aria-label") ?? "",
-    currentText: current?.textContent ?? "",
+    // The label span, without the chevron, icon and count beside it.
+    currentRow: current ? (current.querySelector("span.truncate")?.textContent ?? "") : null,
+    someFolderCollapsed: doc.querySelector("nav [aria-expanded='false']") !== null,
     loading: doc.querySelector("[aria-busy='true']") !== null,
-    searchValue: searchInput?.value ?? "",
+    search: search?.value ?? "",
+    searchFocused: search !== null && doc.activeElement === search,
     clearSearchPresent: doc.querySelector("[aria-label='Clear search']") !== null,
-    listPressed: doc.querySelector("[aria-label='List view']")?.getAttribute("aria-pressed") === "true",
-    gridPressed: doc.querySelector("[aria-label='Grid view']")?.getAttribute("aria-pressed") === "true",
+    error: doc.querySelector("[role='alert'] p")?.textContent ?? null,
   };
 });
 
-/** Names of the tag rows in the sidebar (the buttons after the "Tags" section
- *  header), used for the uniqueness invariant. */
+/** What the list shows, next to what the backend holds for the same view and query. */
+const list = extract((state: State) => {
+  type Row = { title: string; url: string; description: string | null; folder_id: string | null; tags: { id: string }[]; deleted_at: number | null; is_broken: boolean };
+  type Named = { id: string; name: string };
+  const doc = state.document;
+  const heading = doc.querySelector("h1")?.textContent ?? "";
+  const counter = doc.querySelector("h1")?.parentElement?.querySelector("[aria-label$=' results']");
+  const raw = state.window.localStorage.getItem("ferrico:bombadil:db:v1");
+  if (!raw || !counter || doc.querySelector("[aria-label='Clear AI filter']")) return null;
+  const db = JSON.parse(raw) as { bookmarks: Row[]; folders: Named[]; tags: Named[] };
+  const live = db.bookmarks.filter((b) => b.deleted_at === null);
+  const fixedViews: Record<string, Row[]> = {
+    "All Bookmarks": live,
+    Inbox: live.filter((b) => b.folder_id === null),
+    Bin: db.bookmarks.filter((b) => b.deleted_at !== null),
+    "Broken Links": live.filter((b) => b.is_broken),
+  };
+  // Headings carry no id, so a name shared by two views cannot be resolved.
+  const folders = db.folders.filter((f) => f.name === heading);
+  const tags = db.tags.filter((t) => t.name === heading);
+  if (folders.length + tags.length + (heading in fixedViews ? 1 : 0) !== 1) return null;
+  let rows = folders.length
+    ? live.filter((b) => b.folder_id === folders[0].id)
+    : tags.length
+      ? live.filter((b) => b.tags.some((t) => t.id === tags[0].id))
+      : fixedViews[heading];
+  const input = doc.querySelector("input[aria-label='Search bookmarks']") as HTMLInputElement | null;
+  const query = (input?.value ?? "").toLowerCase();
+  // The bin and the broken-links view ignore the search field.
+  if (query && heading !== "Bin" && heading !== "Broken Links") {
+    rows = rows.filter((b) => [b.title, b.url, b.description ?? ""].some((text) => text.toLowerCase().includes(query)));
+  }
+  const expected = rows.map((b) => b.title);
+  // List view only. The list is virtualized, so this is a subset; date headers have no link.
+  const shown = Array.from(doc.querySelectorAll("[data-index]")).flatMap((row) => row.querySelector("a[href]")?.textContent ?? []);
+  return {
+    shownCount: parseInt(counter.getAttribute("aria-label") ?? "", 10),
+    expectedCount: expected.length,
+    strangers: shown.filter((title) => !expected.includes(title)),
+  };
+});
+
+/** The New Bookmark form, and the live bookmarks it can add to. */
+const form = extract((state: State) => {
+  const doc = state.document;
+  const url = doc.querySelector("#bm-url") as HTMLInputElement | null;
+  const title = doc.querySelector("#bm-title") as HTMLInputElement | null;
+  const raw = state.window.localStorage.getItem("ferrico:bombadil:db:v1");
+  const all = raw ? (JSON.parse(raw) as { bookmarks: { url: string; title: string; deleted_at: number | null }[] }).bookmarks : [];
+  return {
+    open: url !== null && title !== null,
+    // The native popup of a focused <select> swallows the next key or click.
+    inSelect: doc.activeElement?.tagName === "SELECT",
+    url: url?.value.trim() ?? "",
+    title: title?.value.trim() ?? "",
+    urlFocused: url !== null && doc.activeElement === url,
+    titleFocused: title !== null && doc.activeElement === title,
+    saved: all.filter((b) => b.deleted_at === null).map((b) => ({ url: b.url, title: b.title })),
+  };
+});
+
+/** Names of the tag rows in the sidebar: the buttons after the "Tags" header. */
 const sidebarTagNames = extract((state: State): string[] => {
   const nav = state.document.querySelector("nav[aria-label='Library navigation']");
-  if (!nav) return [];
   const names: string[] = [];
   let inTags = false;
-  for (const child of Array.from(nav.children)) {
+  for (const child of Array.from(nav?.children ?? [])) {
     const section = child.querySelector(".section-label")?.textContent?.trim();
-    if (section) {
-      inTags = section === "Tags";
-      continue;
-    }
-    if (inTags && child.tagName === "BUTTON") {
-      names.push((child.textContent ?? "").trim());
-    }
+    if (section) inTags = section === "Tags";
+    else if (inTags && child.tagName === "BUTTON") names.push(child.querySelector("span.truncate")?.textContent ?? "");
   }
   return names;
 });
 
-const addButtonPresent = extract(
-  (state: State): boolean => state.document.querySelector("[aria-label='Add bookmark']") !== null,
+/** The key or button the last action pressed, as far as the properties need it. */
+const last = extract((state: State) => {
+  const action = state.lastAction;
+  const none = { key: 0, mod: false, save: false };
+  if (action === null || typeof action === "string") return none;
+  if ("PressKey" in action) {
+    const { code, ctrl, meta } = action.PressKey;
+    return { key: code, mod: Boolean(ctrl || meta), save: false };
+  }
+  return { ...none, save: "Click" in action && (action.Click.fingerprint.textContent ?? "").includes("Save bookmark") };
+});
+
+/** Focus sits in a field that uses Escape itself, or a popup above the dialog is open. */
+const escapeIsTaken = extract((state: State): boolean => {
+  const active = state.document.activeElement;
+  return (
+    state.document.querySelector("[role='menu'], [role='listbox']") !== null ||
+    active?.tagName === "SELECT" ||
+    active?.getAttribute("role") === "combobox"
+  );
+});
+
+const menuOpen = extract((state: State): boolean => state.document.querySelector("[role='menu']") !== null);
+
+const isMac = extract((state: State): boolean => /Mac/.test(state.window.navigator.userAgent));
+
+const contextTargets = extract((state: State): number =>
+  state.document.querySelectorAll("nav[aria-label='Library navigation'] > button[data-drop-target-id], [data-index] > *").length,
 );
 
-// ─── Action results, recorded by custom actions on `window` and read back ────
-// ─── by the extractors below. Append-only, so repeated extraction is safe. ───
-
-type CheckResult = { ok: boolean; detail: string };
-
-// Each extractor inlines its flag literal: extractors are serialized into the
-// page, so a closure over a module-scope variable would not survive.
-const addResults = extract((state: State): CheckResult[] => {
-  const w = state.window as unknown as Record<string, unknown>;
-  return (w.__ferricoBombadilAdds as CheckResult[] | undefined) ?? [];
-});
-const validationResults = extract((state: State): CheckResult[] => {
-  const w = state.window as unknown as Record<string, unknown>;
-  return (w.__ferricoBombadilValidation as CheckResult[] | undefined) ?? [];
-});
-const shortcutResults = extract((state: State): CheckResult[] => {
-  const w = state.window as unknown as Record<string, unknown>;
-  return (w.__ferricoBombadilShortcuts as CheckResult[] | undefined) ?? [];
-});
-const searchEscapeResults = extract((state: State): CheckResult[] => {
-  const w = state.window as unknown as Record<string, unknown>;
-  return (w.__ferricoBombadilSearchEscape as CheckResult[] | undefined) ?? [];
-});
-
-/** Result of the last Escape-key check. Sticky per sequence number so that
- *  running the extractor more than once per state cannot erase a failure. */
-type EscapeResult = CheckResult & { seq: number };
-
-const escapeCheck = extract((state: State): EscapeResult => {
-  const w = state.window as unknown as Record<string, unknown>;
-  const pending = w.__ferricoBombadilEscape as { seq: number; key: string } | null;
-  const done = w.__ferricoBombadilEscapeResult as EscapeResult | undefined;
-  if (!pending) return done ?? { ok: true, detail: "", seq: 0 };
-  if (done && done.seq === pending.seq) return done;
-  const doc = state.document;
-  const dialog = doc.querySelector('[role="dialog"]');
-  let current: string | null = null;
-  if (dialog) {
-    current = `dialog:${dialog.querySelector('[id^="modal-title-"]')?.textContent ?? "?"}`;
-  } else if (doc.querySelector('[aria-label="Back"]')) {
-    current = `settings:${doc.querySelector("nav[aria-label='Settings breadcrumb']")?.textContent ?? "?"}`;
-  }
-  const result: EscapeResult = { ok: current !== pending.key, detail: `overlay still open: ${current ?? "none"}`, seq: pending.seq };
-  w.__ferricoBombadilEscapeResult = result;
-  return result;
-});
+const unsafeUrl = (url: string) => /^(javascript|data|vbscript):/i.test(url);
+const submitted = () => last.current.save || (last.current.key === KEY.enter && last.current.mod);
 
 // ─── Properties ──────────────────────────────────────────────────────────────
 
-/** Navigation state is consistent: the view title always matches the sidebar
- *  row marked aria-current="page" (All Bookmarks / Inbox / Bin / Broken Links,
- *  or the selected folder/tag name). */
+/** The view title names the sidebar row marked as current. Only a folder inside
+ *  a collapsed parent may have no marked row (Sidebar.tsx does not render it). */
 export const sidebarSelectionMatchesHeading = always(() => {
-  const s = shell.current;
-  if (!s || s.heading === "") return false; // the app always renders a view title
-  const label = s.currentLabel;
-  if (label === "") return true; // selection marker not rendered yet (first load)
-  if (label.startsWith("All Bookmarks")) return s.heading === "All Bookmarks";
-  if (label.startsWith("Inbox")) return s.heading === "Inbox";
-  if (label.startsWith("Bin")) return s.heading === "Bin";
-  if (label.startsWith("Broken Links")) return s.heading === "Broken Links";
-  // Folder or tag row: its text contains the name shown as the view title.
-  return s.currentText.includes(s.heading);
+  const { heading, currentRow, someFolderCollapsed } = shell.current;
+  if (currentRow === null) return heading !== "" && someFolderCollapsed;
+  return heading === currentRow;
 });
 
-/** Loading states eventually resolve: from every state, the loading skeleton
- *  (aria-busy) must be gone within 10 seconds. */
-export const loadingEventuallyResolves = always(
-  eventually(() => !shell.current?.loading).within(10, "seconds"),
-);
+const listInSync = () => {
+  const l = list.current;
+  return l === null || (l.shownCount === l.expectedCount && l.strangers.length === 0);
+};
 
-/** Every open overlay can be closed: dialogs expose a "Close dialog" button,
- *  settings pages a "Back" button. */
-export const overlaysAreClosable = always(() => overlay.current?.closable !== false);
+/** The list shows exactly what the backend holds for the view and search query.
+ *  The deadline covers the 300 ms search debounce and the reload after a change.
+ *  The `settle` action keeps other actions from hiding a list that stays stale. */
+export const listMatchesBackend = always(eventually(listInSync).within(1, "seconds"));
 
-/** Escape closes the open overlay (or navigates back from a settings page).
- *  Checked by the escapeOverlay custom action below. */
-export const escapeClosesOverlays = always(() => escapeCheck.current?.ok !== false);
+/** The loading skeleton goes away. */
+export const loadingEventuallyResolves = always(eventually(() => !shell.current.loading).within(2, "seconds"));
 
-/** The search field's clear button is present exactly when the field has text
- *  (mirrors the SearchBox vitest suite). */
-export const searchClearButtonMatchesInput = always(() => {
-  const s = shell.current;
-  if (!s) return true;
-  return s.clearSearchPresent === (s.searchValue !== "");
-});
+/** Every dialog can be closed. A step that writes data may hide the button meanwhile. */
+export const overlaysAreClosable = always(eventually(() => overlay.current.closable).within(1, "seconds"));
 
-/** Escape in the search field clears it. Checked by the escapeClearsSearch
- *  custom action below. */
-export const escapeClearsSearchField = always(() =>
-  searchEscapeResults.current.every((r) => r.ok),
-);
-
-/** Adding a bookmark through the UI persists it: after each addBookmark action
- *  the new bookmark is found in the persisted database. */
-export const addedBookmarksPersist = always(() => addResults.current.every((r) => r.ok));
-
-/** Form validation prevents invalid submissions: submitting the New Bookmark
- *  dialog with empty URL/title keeps the dialog open (no save happens). */
-export const invalidFormIsNotSubmitted = always(() =>
-  validationResults.current.every((r) => r.ok),
-);
-
-/** The new-bookmark keyboard shortcut (Ctrl+N / ⌘N) opens the New Bookmark
- *  dialog. */
-export const newBookmarkShortcutOpensDialog = always(() =>
-  shortcutResults.current.every((r) => r.ok),
-);
-
-/** Tag operations are idempotent: the sidebar never lists the same tag name
- *  twice, no matter how often tags are created. */
-export const tagNamesAreUnique = always(() => {
-  const names = sidebarTagNames.current ?? [];
-  return new Set(names).size === names.length;
-});
-
-// ─── Custom actions (handlers run inside the page; keep self-contained) ──────
-
-/** Presses Escape while an overlay is open and records which overlay was open,
- *  so escapeClosesOverlays can verify it is gone in the next state. */
-const escapeOverlay = registerCustomAction("escapeOverlay", async (document, window) => {
-  const w = window as unknown as Record<string, unknown>;
-  const doc = document;
-  const dialog = doc.querySelector('[role="dialog"]');
-  let key: string | null = null;
-  if (dialog) {
-    key = `dialog:${dialog.querySelector('[id^="modal-title-"]')?.textContent ?? "?"}`;
-  } else if (doc.querySelector('[aria-label="Back"]')) {
-    key = `settings:${doc.querySelector("nav[aria-label='Settings breadcrumb']")?.textContent ?? "?"}`;
-  }
-  if (!key) return;
-  const seq = ((w.__ferricoBombadilEscapeSeq as number | undefined) ?? 0) + 1;
-  w.__ferricoBombadilEscapeSeq = seq;
-  w.__ferricoBombadilEscape = { seq, key };
-  doc.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-});
-
-/** Opens the New Bookmark dialog, fills URL + title with a unique value, saves,
- *  and records whether the bookmark reached the persisted database. */
-const addBookmark = registerCustomAction("addBookmark", async (document, window) => {
-  const w = window as unknown as Record<string, unknown>;
-  const results = (w.__ferricoBombadilAdds as CheckResult[] | undefined) ?? [];
-  w.__ferricoBombadilAdds = results;
-  const record = (ok: boolean, detail: string) => results.push({ ok, detail });
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-  const addBtn = document.querySelector("[aria-label='Add bookmark']");
-  if (!(addBtn instanceof HTMLButtonElement)) return;
-  addBtn.click();
-  await sleep(50);
-
-  const urlInput = document.querySelector("#bm-url");
-  const titleInput = document.querySelector("#bm-title");
-  if (!(urlInput instanceof HTMLInputElement) || !(titleInput instanceof HTMLInputElement)) {
-    record(false, "New Bookmark dialog did not open");
-    return;
-  }
-  const title = `Bombadil ${Math.random().toString(36).slice(2, 10)}`;
-  const setValue = (input: HTMLInputElement, value: string) => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  };
-  setValue(urlInput, `https://example.com/${encodeURIComponent(title)}`);
-  setValue(titleInput, title);
-  await sleep(30);
-
-  const save = Array.from(document.querySelectorAll("button")).find((b) =>
-    b.textContent?.includes("Save bookmark"),
-  );
-  if (!(save instanceof HTMLButtonElement)) {
-    record(false, "Save bookmark button not found");
-    return;
-  }
-  save.click();
-  await sleep(150);
-
-  // The fake backend persists every mutation to localStorage synchronously.
-  const raw = window.localStorage.getItem("ferrico:bombadil:db:v1");
-  record(raw !== null && raw.includes(title), `bookmark "${title}" ${raw?.includes(title) ? "persisted" : "MISSING"}`);
-});
-
-/** Submits the New Bookmark dialog with empty URL/title and records whether
- *  the dialog correctly stays open (validation blocks the save). Closes the
- *  dialog afterwards so exploration can continue. */
-const submitEmptyBookmarkForm = registerCustomAction("submitEmptyBookmarkForm", async (document, window) => {
-  const w = window as unknown as Record<string, unknown>;
-  const results = (w.__ferricoBombadilValidation as CheckResult[] | undefined) ?? [];
-  w.__ferricoBombadilValidation = results;
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-  const addBtn = document.querySelector("[aria-label='Add bookmark']");
-  if (!(addBtn instanceof HTMLButtonElement)) return;
-  addBtn.click();
-  await sleep(50);
-
-  const save = Array.from(document.querySelectorAll("button")).find((b) =>
-    b.textContent?.includes("Save bookmark"),
-  );
-  if (!(save instanceof HTMLButtonElement)) {
-    results.push({ ok: false, detail: "Save bookmark button not found" });
-    return;
-  }
-  save.click(); // both required fields are empty
-  await sleep(50);
-
-  const stillOpen = document.querySelector('[role="dialog"]') !== null;
-  results.push({
-    ok: stillOpen,
-    detail: stillOpen ? "dialog stayed open on empty submit" : "dialog CLOSED on empty submit — invalid save went through",
-  });
-  // Cleanup: close the dialog again.
-  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-});
-
-/** Presses the new-bookmark shortcut (Ctrl+N, or ⌘N on macOS) and records
- *  whether the New Bookmark dialog opened. Closes it afterwards. */
-const pressNewBookmarkShortcut = registerCustomAction("pressNewBookmarkShortcut", async (document, window) => {
-  const w = window as unknown as Record<string, unknown>;
-  const results = (w.__ferricoBombadilShortcuts as CheckResult[] | undefined) ?? [];
-  w.__ferricoBombadilShortcuts = results;
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-  const isMac = /Mac/.test(window.navigator.userAgent);
-  document.dispatchEvent(
-    new KeyboardEvent("keydown", {
-      key: "n",
-      bubbles: true,
-      cancelable: true,
-      ctrlKey: !isMac,
-      metaKey: isMac,
-    }),
-  );
-  await sleep(50);
-
-  const dialog = document.querySelector('[role="dialog"]');
-  const title = dialog?.querySelector('[id^="modal-title-"]')?.textContent ?? "";
-  results.push({
-    ok: title === "New Bookmark",
-    detail: title === "New Bookmark" ? "shortcut opened New Bookmark" : `shortcut opened "${title || "nothing"}"`,
-  });
-  // Cleanup: close the dialog again.
-  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-});
-
-/** Types into the search field and presses Escape, recording whether the field
- *  was cleared (mirrors the SearchBox vitest suite). */
-const escapeClearsSearch = registerCustomAction("escapeClearsSearch", async (document, window) => {
-  const w = window as unknown as Record<string, unknown>;
-  const results = (w.__ferricoBombadilSearchEscape as CheckResult[] | undefined) ?? [];
-  w.__ferricoBombadilSearchEscape = results;
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-  const input = document.querySelector("input[aria-label='Search bookmarks']");
-  if (!(input instanceof HTMLInputElement)) return;
-  input.focus();
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "bombadil-query");
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-  await sleep(30);
-  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-  await sleep(50);
-  results.push({
-    ok: input.value === "",
-    detail: input.value === "" ? "Escape cleared the search field" : `field still holds "${input.value}"`,
+/** Escape closes a dialog and leaves a settings page ("Close dialog" in src/shortcuts.ts). */
+export const escapeClosesOverlays = always(() => {
+  const before = overlay.current;
+  if (before.kind === "none" || !before.closable || escapeIsTaken.current) return true;
+  return next(() => {
+    if (last.current.key !== KEY.escape) return true;
+    return before.kind === "dialog" ? overlay.current.kind !== "dialog" : overlay.current.title !== before.title;
   });
 });
 
-// ─── Action generators ───────────────────────────────────────────────────────
+/** Escape clears a focused search field (SearchBox.test.tsx). */
+export const escapeClearsSearchField = always(() => {
+  if (!shell.current.searchFocused || shell.current.search === "" || overlay.current.kind !== "none") return true;
+  return next(() => last.current.key !== KEY.escape || shell.current.search === "");
+});
 
-const noOverlay = () => overlay.current?.key === null;
-
-const escapeActions = actions(() => [escapeOverlay()]).when(() => overlay.current?.key !== null);
-
-const addActions = actions(() => [addBookmark()]).when(() => noOverlay() && addButtonPresent.current);
-
-const validationActions = actions(() => [submitEmptyBookmarkForm()]).when(
-  () => noOverlay() && addButtonPresent.current,
+/** The clear button is there exactly when the search field has text (SearchBox.test.tsx). */
+export const searchClearButtonMatchesInput = always(
+  () => shell.current.clearSearchPresent === (shell.current.search !== ""),
 );
 
-const shortcutActions = actions(() => [pressNewBookmarkShortcut()]).when(() => noOverlay());
+/** Saving a valid bookmark closes the dialog and adds exactly that bookmark. */
+export const validBookmarkIsSaved = always(() => {
+  const { open, inSelect, url, title, saved } = form.current;
+  if (!open || inSelect || !url || !title || unsafeUrl(url)) return true;
+  return next(() => {
+    if (!submitted()) return true;
+    return eventually(
+      () =>
+        !form.current.open &&
+        form.current.saved.length === saved.length + 1 &&
+        form.current.saved.some((b) => b.url === url && b.title === title),
+    ).within(5, "seconds");
+  });
+});
 
-const searchActions = actions(() => [escapeClearsSearch()]).when(() => noOverlay());
+/** Saving without a URL or title keeps the dialog open, adds nothing, and never
+ *  reaches the backend, whose refusal would show as an error. */
+export const incompleteBookmarkIsNotSubmitted = always(() => {
+  const { open, inSelect, url, title, saved } = form.current;
+  if (!open || inSelect || (url && title) || shell.current.error !== null) return true;
+  return next(() => {
+    if (!submitted()) return true;
+    return form.current.open && form.current.saved.length === saved.length && shell.current.error === null;
+  });
+});
 
-/** Mostly Bombadil's default exploration (clicks, typing, scrolling,
- *  navigation, reloads), plus the domain-specific actions above. */
+/** A script-capable URL is refused visibly and adds nothing (validate_url in db.rs). */
+export const unsafeUrlIsRefused = always(() => {
+  const { open, inSelect, url, title, saved } = form.current;
+  if (!open || inSelect || !title || !unsafeUrl(url)) return true;
+  return next(() => {
+    if (!submitted()) return true;
+    return eventually(
+      () => form.current.open && form.current.saved.length === saved.length && shell.current.error !== null,
+    ).within(2, "seconds");
+  });
+});
+
+/** Nothing else the UI offers ends in an error banner. */
+export const noUnexpectedErrorBanner = always(
+  () => shell.current.error === null || shell.current.error === "unsafe URL scheme",
+);
+
+/** Ctrl+N (⌘N on macOS) opens the New Bookmark dialog. */
+export const newBookmarkShortcutOpensDialog = always(() => {
+  if (overlay.current.kind !== "none") return true;
+  return next(() => !(last.current.key === KEY.n && last.current.mod) || overlay.current.title === "New Bookmark");
+});
+
+/** The sidebar never lists a tag name twice. */
+export const tagNamesAreUnique = always(
+  () => new Set(sidebarTagNames.current).size === sidebarTagNames.current.length,
+);
+
+// ─── Actions ─────────────────────────────────────────────────────────────────
+
+const mod = () => (isMac.current ? { meta: true } : { ctrl: true });
+const noOverlay = () => overlay.current.kind === "none";
+
+const escape = actions(() => [{ PressKey: { code: KEY.escape } }]).when(
+  () => !noOverlay() || (shell.current.searchFocused && shell.current.search !== ""),
+);
+
+const shortcuts = actions(() => [
+  { PressKey: { code: KEY.n, ...mod() } },
+  { PressKey: { code: KEY.f, ...mod() } },
+]).when(noOverlay);
+
+/** The default `inputs` skip type="search" fields. Short lowercase queries hit
+ *  some of the seeded bookmarks; longer ones mostly hit nothing. */
+const search = weighted([
+  [3, actions(() => [{ TypeText: { text: { Regexp: "[a-z]{1,2}" } } }]).when(() => shell.current.search.length < 4)],
+  [1, actions(() => [{ TypeText: { text: { Text: [1, 12] } } }])],
+  [1, actions(() => [{ PressKey: { code: KEY.backspace } }])],
+  [3, actions(() => ["Wait"])], // lets the debounce fire
+]).when(() => noOverlay() && shell.current.searchFocused);
+
+/** Random text is never a URL, so the URL field gets its own generator. */
+const bookmarkForm = weighted([
+  [
+    4,
+    weighted([
+      [6, actions(() => [{ TypeText: { text: { Regexp: "https://[a-z]{1,12}\\.example/[a-zA-Z0-9]{0,10}" } } }])],
+      [1, actions(() => [{ TypeText: { text: { Regexp: "(javascript|data|vbscript|JavaScript):[a-z]{1,8}" } } }])],
+    ]).when(() => form.current.urlFocused && form.current.url === ""),
+  ],
+  [4, actions(() => [{ TypeText: { text: { Text: [1, 40] } } }]).when(() => form.current.titleFocused && form.current.title === "")],
+  [2, actions(() => [{ PressKey: { code: KEY.tab } }])],
+  [2, actions(() => [{ PressKey: { code: KEY.enter, ...mod() } }])],
+]).when(() => form.current.open);
+
+/** Right click, which Bombadil has no built-in action for. New Subfolder, for
+ *  example, is only reachable through a context menu. */
+const openContextMenu = registerCustomAction("openContextMenu", async (document, _window, index: number) => {
+  const targets = document.querySelectorAll(
+    "nav[aria-label='Library navigation'] > button[data-drop-target-id], [data-index] > *",
+  );
+  const target = targets[index];
+  if (!target) return;
+  const box = target.getBoundingClientRect();
+  target.dispatchEvent(
+    new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: box.x + 20, clientY: box.y + 10 }),
+  );
+});
+
+const contextMenus = actions(() =>
+  Array.from({ length: contextTargets.current }, (_, index) => openContextMenu(index)),
+).when(noOverlay);
+
+const menuItems = clicks
+  .filter((action) => isAction(action, "Click") && action.Click.fingerprint.role === "menuitem")
+  .when(menuOpen);
+
+/** Waits while the list is out of sync, so that a list that never catches up is
+ *  noticed. The weight still lets a few other actions in during the debounce. */
+const settle = actions(() => ["Wait"]).when(() => !listInSync());
+
+/** Mostly Bombadil's default exploration: clicks, typing, scrolling, reloads. */
 export const bombadilActions = weighted([
   [10, defaultActions],
-  [1, escapeActions],
-  [1, addActions],
-  [1, validationActions],
-  [1, shortcutActions],
-  [1, searchActions],
+  [3, escape],
+  [2, shortcuts],
+  [5, search],
+  [8, bookmarkForm],
+  [1, contextMenus],
+  [10, menuItems],
+  [1000, settle],
 ]);
