@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { domainOf, initials, extractErrorMessage, formatDate, duckduckgoFavicon, isWithinFolder } from './utils'
-import { makeFolder } from './test-utils'
+import { domainOf, initials, extractErrorMessage, formatDate, duckduckgoFavicon, selectionExists } from './utils'
+import { makeFolder, makeTag } from './test-utils'
 
 describe('duckduckgoFavicon', () => {
   it('returns favicon url for valid url', () => {
@@ -84,26 +84,21 @@ describe('formatDate', () => {
   })
 })
 
-describe('isWithinFolder', () => {
-  const folders = [
-    makeFolder({ id: 'work' }),
-    makeFolder({ id: 'projects', parent_id: 'work' }),
-    makeFolder({ id: 'ferrico', parent_id: 'projects' }),
-    makeFolder({ id: 'recipes' }),
-  ]
+describe('selectionExists', () => {
+  const sidebar = {
+    folders: [makeFolder({ id: 'f' })],
+    tags: [makeTag({ id: 't' })],
+    counts: { total: 0, inbox: 0, bin: 0, broken: 0 },
+  }
 
-  it('matches the folder itself and any depth below it', () => {
-    expect(isWithinFolder(folders, 'work', 'work')).toBe(true)
-    expect(isWithinFolder(folders, 'ferrico', 'work')).toBe(true)
+  it('looks up folders and tags separately', () => {
+    expect(selectionExists({ type: 'folder', id: 'f' }, sidebar)).toBe(true)
+    expect(selectionExists({ type: 'tag', id: 't' }, sidebar)).toBe(true)
+    expect(selectionExists({ type: 'folder', id: 't' }, sidebar)).toBe(false)
+    expect(selectionExists({ type: 'tag', id: 'f' }, sidebar)).toBe(false)
   })
 
-  it('does not match siblings or ancestors', () => {
-    expect(isWithinFolder(folders, 'recipes', 'work')).toBe(false)
-    expect(isWithinFolder(folders, 'work', 'projects')).toBe(false)
-  })
-
-  it('ends on a parent cycle', () => {
-    const cycle = [makeFolder({ id: 'a', parent_id: 'b' }), makeFolder({ id: 'b', parent_id: 'a' })]
-    expect(isWithinFolder(cycle, 'a', 'x')).toBe(false)
+  it('always accepts the fixed views', () => {
+    expect(selectionExists({ type: 'bin' }, sidebar)).toBe(true)
   })
 })

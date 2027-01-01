@@ -358,6 +358,7 @@ describe('MobileApp write flows', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: /Filter/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Actions for folder Work' }))
+    mockBackend({ sidebar: makeSidebar({ folders: [] }) }) // the backend deletes the whole subtree
     fireEvent.click(await screen.findByRole('button', { name: /Delete folder/ }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('delete_folder', { id: 'work' }))
     await waitFor(() => {

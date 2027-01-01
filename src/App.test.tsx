@@ -225,6 +225,27 @@ function rows(n: number): Bookmark[] {
 }
 
 describe('App folder deletion', () => {
+  it('leaves the view of a folder that vanished in the backend', async () => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    let folders = [makeFolder({ id: 'work', name: 'Work' })]
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === 'get_bookmarks') return Promise.resolve(page([], 0))
+      if (cmd === 'get_sidebar') return Promise.resolve({ ...makeSidebar(0), folders })
+      if (cmd === 'clear_all_data') folders = []
+      return Promise.resolve(null)
+    })
+
+    render(<App />)
+    fireEvent.click(await screen.findByText('Work'))
+    await screen.findByRole('heading', { level: 1, name: 'Work' })
+    fireEvent.click(screen.getByText('Settings'))
+    fireEvent.click(await screen.findByText('Clear all data…'))
+    fireEvent.click(await screen.findByText('Yes, delete everything'))
+
+    await screen.findByRole('heading', { level: 1, name: 'All Bookmarks' })
+  })
+
   it('leaves the view of a subfolder when its parent is deleted', async () => {
     vi.clearAllMocks()
     localStorage.clear()
