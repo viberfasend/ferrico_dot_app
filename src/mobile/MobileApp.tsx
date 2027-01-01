@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { subscribeToBackupSync, subscribeToCoverUpdated, type UnlistenFn } from '../events'
 import type { Bookmark, BookmarksPage, Counts, Folder, SidebarData, Tag, ViewMode } from '../types'
-import { duckduckgoFavicon, extractErrorMessage } from '../utils'
+import { duckduckgoFavicon, extractErrorMessage, isWithinFolder } from '../utils'
 import { MobileHeader } from './MobileHeader'
 import type { SearchBoxHandle } from '../components/SearchBox'
 import { FilterDrawer } from './FilterDrawer'
@@ -330,12 +330,13 @@ export function MobileApp() {
   const handleDeleteFolder = useCallback(async (id: string) => {
     try {
       await invoke('delete_folder', { id })
-      if (selection.type === 'folder' && selection.id === id) setSelection({ type: 'all' })
+      // Deleting a folder deletes its subfolders too.
+      if (selection.type === 'folder' && isWithinFolder(folders, selection.id, id)) setSelection({ type: 'all' })
       reload()
     } catch (e) {
       setError(extractErrorMessage(e))
     }
-  }, [reload, selection])
+  }, [reload, selection, folders])
 
   const handleAddTag = useCallback(async (name: string, color: string) => {
     try {

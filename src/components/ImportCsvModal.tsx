@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import Papa from 'papaparse'
 import { IconClose } from './icons'
+import { useEscapeToClose } from './useEscapeToClose'
 
 const CHUNK_SIZE = 500
 
@@ -191,6 +192,8 @@ export function ImportCsvModal({ onClose, onDone, csvDropPath, onCsvDropConsumed
     : 0
 
   const canImport = mapping.url !== null && mapping.title !== null && !claudeLoading
+
+  useEscapeToClose(onClose, step !== 'importing')
 
   const stepTitle: Record<Step, string> = {
     select:    'Import CSV',

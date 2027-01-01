@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import App, { setListCacheEntry } from './App'
-import { makeBookmark } from './test-utils'
+import { makeBookmark, makeFolder } from './test-utils'
 import type { Bookmark, SidebarData } from './types'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -223,6 +223,32 @@ describe('App bookmark pagination', () => {
 function rows(n: number): Bookmark[] {
   return Array.from({ length: n }, (_, i) => makeBookmark({ id: `bm-${i}`, title: `B${i}` }))
 }
+
+describe('App folder deletion', () => {
+  it('leaves the view of a subfolder when its parent is deleted', async () => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    let folders = [
+      makeFolder({ id: 'work', name: 'Work' }),
+      makeFolder({ id: 'projects', name: 'Projects', parent_id: 'work' }),
+    ]
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === 'get_bookmarks') return Promise.resolve(page([], 0))
+      if (cmd === 'get_sidebar') return Promise.resolve({ ...makeSidebar(0), folders })
+      if (cmd === 'delete_folder') folders = [] // the backend deletes the whole subtree
+      return Promise.resolve(null)
+    })
+
+    render(<App />)
+    fireEvent.click(await screen.findByText('Projects'))
+    await screen.findByRole('heading', { level: 1, name: 'Projects' })
+    fireEvent.contextMenu(screen.getByText('Work'))
+    fireEvent.click(await screen.findByText('Delete Folder'))
+
+    await screen.findByRole('heading', { level: 1, name: 'All Bookmarks' })
+    expect(invoke).toHaveBeenCalledWith('delete_folder', { id: 'work' })
+  })
+})
 
 describe('setListCacheEntry (list cache LRU)', () => {
   it('caches rows for a non-search view', () => {

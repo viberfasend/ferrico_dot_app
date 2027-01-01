@@ -344,6 +344,28 @@ describe('MobileApp write flows', () => {
     })
   })
 
+  it('resets the filter when the parent of the picked folder is deleted', async () => {
+    mockBackend({ sidebar: makeSidebar({ folders: [
+      makeFolder({ id: 'work', name: 'Work' }),
+      makeFolder({ id: 'projects', name: 'Projects', parent_id: 'work' }),
+    ] }) })
+    render(<MobileApp />)
+    await screen.findByText('Example')
+    fireEvent.click(screen.getByRole('button', { name: 'Filter by folder or tag' }))
+    fireEvent.click(screen.getByRole('button', { name: /^Projects/ }))
+    await waitFor(() => {
+      expect(invoke).toHaveBeenLastCalledWith('get_bookmarks', expect.objectContaining({ folderId: 'projects' }))
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Filter/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for folder Work' }))
+    fireEvent.click(await screen.findByRole('button', { name: /Delete folder/ }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('delete_folder', { id: 'work' }))
+    await waitFor(() => {
+      const calls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'get_bookmarks')
+      expect(calls[calls.length - 1][1]).toMatchObject({ folderId: null })
+    })
+  })
+
   it('deletes a tag through its action sheet', async () => {
     mockBackend()
     render(<MobileApp />)
