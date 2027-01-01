@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { subscribeToBookmarkAdded, subscribeToHealthCheckProgress, subscribeToCoverUpdated, subscribeToBackupSync, type UnlistenFn } from './events'
 import type { Bookmark, BookmarksPage, Folder, Tag, Selection, ViewMode, SortKey, SidebarData } from './types'
-import { extractErrorMessage, duckduckgoFavicon, domainOf, isWithinFolder } from './utils'
+import { extractErrorMessage, duckduckgoFavicon, domainOf, selectionExists } from './utils'
 import { ContextMenu, type CtxMenuState } from './components/ContextMenu'
 import { BookmarkList } from './components/BookmarkList'
 import { BookmarkGrid } from './components/BookmarkGrid'
@@ -348,6 +348,7 @@ export default function App() {
       const s = await invoke<SidebarData>('get_sidebar')
       setFolders(s.folders)
       setTags(s.tags)
+      setSelection((prev) => (selectionExists(prev, s) ? prev : { type: 'all' }))
       setTotalCount(s.counts.total)
       setInboxCount(s.counts.inbox)
       setBinCount(s.counts.bin)
@@ -544,13 +545,11 @@ export default function App() {
   const handleDeleteFolder = useCallback(async (id: string) => {
     try {
       await invoke('delete_folder', { id })
-      // Deleting a folder deletes its subfolders too.
-      if (selection.type === 'folder' && isWithinFolder(folders, selection.id, id)) setSelection({ type: 'all' })
       refresh()
     } catch (e) {
       setError(extractErrorMessage(e))
     }
-  }, [refresh, selection, folders])
+  }, [refresh])
 
   const handleAddTag = useCallback(async (name: string, color: string) => {
     try {
@@ -579,12 +578,11 @@ export default function App() {
   const handleDeleteTag = useCallback(async (id: string) => {
     try {
       await invoke('delete_tag', { id })
-      if (selection.type === 'tag' && selection.id === id) setSelection({ type: 'all' })
       refresh()
     } catch (e) {
       setError(extractErrorMessage(e))
     }
-  }, [refresh, selection])
+  }, [refresh])
 
   const handleRestoreBookmark = useCallback(async (id: string) => {
     removeLocal([id]) // optimistic — leaves the current (bin) view
