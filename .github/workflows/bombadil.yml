@@ -1,0 +1,64 @@
+name: Bombadil
+
+# Property-based frontend tests: Bombadil autonomously explores the app in a
+# real browser and checks the invariants in bombadil/specification.ts after
+# every action. The app under test is the special Bombadil build
+# (bun run build:bombadil), which installs a fake in-browser Tauri backend so
+# the frontend can run outside the desktop shell — see bombadil/README.md.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: bombadil-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bombadil:
+    name: Bombadil property-based UI tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build app (Bombadil target with mock backend)
+        run: bun run build:bombadil
+
+      - name: Start preview server
+        run: bun run preview:bombadil &
+
+      - name: Wait for preview server
+        run: curl --retry 30 --retry-all-errors --retry-delay 2 --silent --fail http://localhost:4173 >/dev/null
+
+      # The action installs Chrome for Testing and runs `bombadil browser test`.
+      # `version` must match the @antithesishq/bombadil devDependency — the
+      # specification language changed in 0.7.0, so an older action default
+      # (or the v2 action, which pins 0.6.x) cannot run this specification.
+      - name: Run Bombadil
+        uses: antithesishq/bombadil-action@v3
+        with:
+          version: 0.9.0
+          driver: browser
+          origin: http://localhost:4173
+          specification: ./bombadil/specification.ts
+          time-limit: 2m
+          exit-on-violation: true
+          output-path: bombadil-output
+
+      - name: Upload Bombadil trace
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bombadil-output
+          path: bombadil-output
+          if-no-files-found: ignore
