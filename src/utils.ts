@@ -1,4 +1,4 @@
-import type { Folder } from './types'
+import type { SidebarData } from './types'
 
 export function duckduckgoFavicon(url: string): string {
   try {
@@ -38,15 +38,10 @@ export function extractErrorMessage(e: unknown): string {
   return String(e)
 }
 
-/** Whether `folderId` is `ancestorId` itself or nested anywhere below it. */
-export function isWithinFolder(folders: Folder[], folderId: string, ancestorId: string): boolean {
-  const parents = new Map(folders.map((f) => [f.id, f.parent_id]))
-  const seen = new Set<string>()
-  let current: string | null | undefined = folderId
-  while (current && !seen.has(current)) {
-    if (current === ancestorId) return true
-    seen.add(current)
-    current = parents.get(current)
-  }
-  return false
+/** False once the selected folder or tag is gone, e.g. deleted with its parent
+ *  folder, by "Clear all data", or on another machine and then synced. */
+export function selectionExists(selection: { type: string; id?: string }, sidebar: SidebarData): boolean {
+  if (selection.type === 'folder') return sidebar.folders.some((f) => f.id === selection.id)
+  if (selection.type === 'tag') return sidebar.tags.some((t) => t.id === selection.id)
+  return true
 }

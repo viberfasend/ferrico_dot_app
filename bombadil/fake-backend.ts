@@ -20,6 +20,7 @@
  * - `open_url` resolves without navigating anywhere.
  * - File pickers (`pick_import_file`, `pick_csv_file`) return null ("cancelled").
  * - Search is case-insensitive substring matching rather than fuzzy matching.
+ * - Deleted folders and tags and purged bookmarks are dropped, not tombstoned.
  */
 
 export const DB_KEY = 'ferrico:bombadil:db:v1'
@@ -129,6 +130,8 @@ function seed(): Db {
     { id: 'fold-1', name: 'Work', parent_id: null, created_at: base },
     { id: 'fold-2', name: 'Reading', parent_id: null, created_at: base + 1 },
     { id: 'fold-3', name: 'Projects', parent_id: 'fold-1', created_at: base + 2 },
+    { id: 'fold-4', name: 'Ferrico', parent_id: 'fold-3', created_at: base + 3 },
+    { id: 'fold-5', name: 'Articles', parent_id: 'fold-2', created_at: base + 4 },
   ]
   let n = 0
   const bm = (partial: Partial<Bookmark> & Pick<Bookmark, 'url' | 'title'>): Bookmark => ({
@@ -152,7 +155,7 @@ function seed(): Db {
     bm({ url: 'https://developer.mozilla.org/', title: 'MDN Web Docs' }),
     bm({ url: 'https://tauri.app/learn/', title: 'Tauri Guides', folder_id: 'fold-3', tags: [tags[0], tags[2]] }),
     bm({ url: 'https://broken.example.com/', title: 'Broken Example', is_broken: true }),
-    bm({ url: 'https://news.example.com/', title: 'Old News', folder_id: 'fold-2', deleted_at: base + 100000 }),
+    bm({ url: 'https://news.example.com/', title: 'Old News', folder_id: 'fold-2', deleted_at: nowSecs() - 86400 }),
     bm({ url: 'https://example.com/', title: 'Example Domain', tags: [tags[2]] }),
     // Same URL as the previous row: gives the deduplicate modal a group.
     bm({ url: 'https://example.com/', title: 'Example Domain (mirror)', folder_id: 'fold-1' }),
@@ -209,6 +212,73 @@ function findFolder(id: string): Folder {
   return f
 }
 
+function findLive(id: string): Bookmark {
+  const b = findBookmark(id)
+  if (b.deleted_at !== null) fail(`bookmark not found: ${id}`)
+  return b
+}
+
+function findBinned(id: string): Bookmark {
+  const b = findBookmark(id)
+  if (b.deleted_at === null) fail(`bookmark not found: ${id}`)
+  return b
+}
+
+function softDelete(b: Bookmark): void {
+  b.deleted_at = nowSecs()
+  b.updated_at = b.deleted_at
+}
+
+// SQLite's default BINARY collation: case-sensitive, not locale-aware.
+const byName = (a: { name: string }, b: { name: string }) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+
+const tooDeep = `folders can only be nested ${MAX_FOLDER_DEPTH} levels deep`
+
+/** Ids of a folder and everything nested below it. */
+function subtreeIds(id: string): Set<string> {
+  const ids = new Set([id])
+  let size = 0
+  while (ids.size > size) {
+    size = ids.size
+    for (const f of db.folders) if (f.parent_id && ids.has(f.parent_id)) ids.add(f.id)
+  }
+  return ids
+}
+
+/** Levels in a folder's subtree: 1 for a folder without subfolders. */
+function subtreeHeight(id: string): number {
+  return 1 + Math.max(0, ...db.folders.filter((f) => f.parent_id === id).map((f) => subtreeHeight(f.id)))
+}
+
+function addFolder(name: string, parentId: string | null): Folder {
+  if (!name.trim()) fail('folder name is required')
+  if (parentId && folderDepth(findFolder(parentId)) >= MAX_FOLDER_DEPTH) fail(tooDeep)
+  const folder: Folder = { id: nextId('fold'), name, parent_id: parentId, created_at: nowSecs() }
+  db.folders.push(folder)
+  return folder
+}
+
+/** Resolves a path like "Work/Projects", creating what is missing. Segments past the depth cap are ignored. */
+function findOrCreateFolder(path: string): Folder {
+  const segments = path.split('/').map((s) => s.trim()).filter(Boolean)
+  let folder = null as Folder | null
+  for (const name of segments.slice(0, MAX_FOLDER_DEPTH)) {
+    const parentId: string | null = folder?.id ?? null
+    folder = db.folders.find((f) => f.name === name && f.parent_id === parentId) ?? addFolder(name, parentId)
+  }
+  return folder ?? fail('folder name is required')
+}
+
+/** Adding an existing name returns the existing tag. Names are case-sensitive. */
+function findOrCreateTag(name: string, color: string): Tag {
+  if (!name.trim()) fail('tag name is required')
+  const existing = db.tags.find((t) => t.name === name)
+  if (existing) return existing
+  const tag: Tag = { id: nextId('tag'), name, color, created_at: nowSecs() }
+  db.tags.push(tag)
+  return tag
+}
+
 /** 1-based depth of a folder, walking parent_id up to the root. */
 function folderDepth(folder: Folder): number {
   let depth = 1
@@ -254,10 +324,10 @@ function addBookmarkRecord(input: {
 }): Bookmark {
   const url = typeof input.url === 'string' ? input.url.trim() : ''
   const title = typeof input.title === 'string' ? input.title.trim() : ''
-  // Validation mirrors db.rs: blank url/title and javascript:/data: URLs are rejected.
-  if (!url) fail('URL is required')
-  if (/^(javascript|data)\s*:/i.test(url)) fail(`unsupported URL scheme: ${url}`)
-  if (!title) fail('Title is required')
+  // Validation mirrors db.rs: blank url/title and script-capable URLs are rejected.
+  if (!url) fail('url is required')
+  if (/^(javascript|data|vbscript):/i.test(url)) fail('unsafe URL scheme')
+  if (!title) fail('title is required')
   const folderId = typeof input.folder_id === 'string' && input.folder_id ? input.folder_id : null
   if (folderId) findFolder(folderId)
   const tagIds = Array.isArray(input.tag_ids) ? (input.tag_ids as string[]) : []
@@ -308,9 +378,20 @@ export function handleCommand(cmd: string, args: Args): unknown {
       return { items: rows.slice(offset, offset + limit), total: rows.length }
     }
     case 'get_sidebar':
-      return { folders: db.folders, tags: db.tags, counts: counts() }
+      return {
+        // Folder counts leave out binned bookmarks, tag counts include them, as in db.rs.
+        folders: db.folders
+          .map((f) => ({ ...f, bookmark_count: liveBookmarks().filter((b) => b.folder_id === f.id).length }))
+          .sort(byName),
+        tags: db.tags
+          .map((t) => ({ ...t, bookmark_count: db.bookmarks.filter((b) => b.tags.some((x) => x.id === t.id)).length }))
+          .sort(byName),
+        counts: counts(),
+      }
     case 'get_bin_bookmarks':
-      return db.bookmarks.filter((b) => b.deleted_at !== null)
+      return db.bookmarks
+        .filter((b) => b.deleted_at !== null)
+        .sort((a, b) => (b.deleted_at ?? 0) - (a.deleted_at ?? 0))
     case 'get_broken_bookmarks':
       return liveBookmarks().filter((b) => b.is_broken)
     case 'related_tags': {
@@ -345,18 +426,25 @@ export function handleCommand(cmd: string, args: Args): unknown {
     case 'add_bookmark':
       return addBookmarkRecord((args?.input ?? {}) as Record<string, unknown>)
     case 'delete_bookmark':
+      softDelete(findLive(args?.id as string))
+      save(db)
+      return null
     case 'delete_bookmarks': {
-      const ids = cmd === 'delete_bookmark' ? [args?.id as string] : ((args?.ids as string[]) ?? [])
-      const ts = nowSecs()
-      for (const id of ids) findBookmark(id).deleted_at = ts
+      // Unlike delete_bookmark, unknown and already deleted ids are skipped.
+      const ids = new Set((args?.ids as string[]) ?? [])
+      for (const b of liveBookmarks()) if (ids.has(b.id)) softDelete(b)
       save(db)
       return null
     }
-    case 'restore_bookmark':
-      findBookmark(args?.id as string).deleted_at = null
+    case 'restore_bookmark': {
+      const b = findBinned(args?.id as string)
+      b.updated_at = Math.max(nowSecs(), (b.deleted_at ?? 0) + 1)
+      b.deleted_at = null
       save(db)
       return null
+    }
     case 'permanently_delete_bookmark':
+      findBinned(args?.id as string)
       db.bookmarks = db.bookmarks.filter((b) => b.id !== args?.id)
       save(db)
       return null
@@ -372,7 +460,7 @@ export function handleCommand(cmd: string, args: Args): unknown {
       return null
     }
     case 'move_bookmark': {
-      const b = findBookmark(args?.id as string)
+      const b = findLive(args?.id as string)
       const folderId = (args?.folderId as string | null) ?? null
       if (folderId) findFolder(folderId)
       b.folder_id = folderId
@@ -389,10 +477,10 @@ export function handleCommand(cmd: string, args: Args): unknown {
         for (const t of discard.tags) {
           if (!keeper.tags.some((k) => k.id === t.id)) keeper.tags.push(t)
         }
-        if (!keeper.description && discard.description) keeper.description = discard.description
+        // Discards go to the bin, where they can be restored.
+        if (discard.deleted_at === null) softDelete(discard)
       }
-      const discardIds = new Set(input.discard_ids ?? [])
-      db.bookmarks = db.bookmarks.filter((b) => !discardIds.has(b.id))
+      keeper.updated_at = nowSecs()
       save(db)
       return null
     }
@@ -405,41 +493,26 @@ export function handleCommand(cmd: string, args: Args): unknown {
 
     // ── Folder mutations ───────────────────────────────────────────────────
     case 'add_folder': {
-      const name = typeof args?.name === 'string' ? args.name.trim() : ''
-      if (!name) fail('Folder name is required')
-      const parentId = (args?.parentId as string | null) ?? null
-      if (parentId) {
-        const parent = findFolder(parentId)
-        if (folderDepth(parent) >= MAX_FOLDER_DEPTH) fail('maximum folder depth reached')
-      }
-      const folder: Folder = { id: nextId('fold'), name, parent_id: parentId, created_at: nowSecs() }
-      db.folders.push(folder)
+      const folder = addFolder((args?.name as string) ?? '', (args?.parentId as string | null) ?? null)
       save(db)
-      return folder
+      return { ...folder, bookmark_count: 0 }
     }
     case 'delete_folder': {
-      const folder = findFolder(args?.id as string)
-      // Mirrors db.rs: contained bookmarks move to the inbox (folder_id null).
-      for (const b of db.bookmarks) if (b.folder_id === folder.id) b.folder_id = null
-      // Orphaned subfolders are re-parented to the deleted folder's parent.
-      for (const f of db.folders) if (f.parent_id === folder.id) f.parent_id = folder.parent_id
-      db.folders = db.folders.filter((f) => f.id !== folder.id)
+      // The whole subtree goes; its bookmarks move to the inbox.
+      const ids = subtreeIds(findFolder(args?.id as string).id)
+      for (const b of db.bookmarks) if (b.folder_id && ids.has(b.folder_id)) b.folder_id = null
+      db.folders = db.folders.filter((f) => !ids.has(f.id))
       save(db)
       return null
     }
     case 'move_folder': {
       const folder = findFolder(args?.id as string)
       const parentId = (args?.parentId as string | null) ?? null
-      if (parentId === folder.id) fail('cannot move a folder into itself')
+      if (parentId === folder.id) fail('a folder cannot be its own parent')
       if (parentId) {
         const parent = findFolder(parentId)
-        // Reject cycles: parent must not be a descendant of the folder.
-        let cur: Folder | undefined = parent
-        while (cur) {
-          if (cur.id === folder.id) fail('cannot move a folder into its own subtree')
-          cur = cur.parent_id ? db.folders.find((f) => f.id === cur?.parent_id) : undefined
-        }
-        if (folderDepth(parent) >= MAX_FOLDER_DEPTH) fail('maximum folder depth reached')
+        if (subtreeIds(folder.id).has(parentId)) fail('cannot move a folder into one of its own subfolders')
+        if (folderDepth(parent) + subtreeHeight(folder.id) > MAX_FOLDER_DEPTH) fail(tooDeep)
       }
       folder.parent_id = parentId
       save(db)
@@ -448,15 +521,7 @@ export function handleCommand(cmd: string, args: Args): unknown {
 
     // ── Tag mutations ──────────────────────────────────────────────────────
     case 'add_tag': {
-      const name = typeof args?.name === 'string' ? args.name.trim() : ''
-      if (!name) fail('Tag name is required')
-      const color = typeof args?.color === 'string' ? args.color : '#bf8b5e'
-      // Mirrors db.rs (INSERT OR IGNORE): creating an existing name is idempotent
-      // and returns the existing tag.
-      const existing = db.tags.find((t) => t.name.toLowerCase() === name.toLowerCase())
-      if (existing) return existing
-      const tag: Tag = { id: nextId('tag'), name, color, created_at: nowSecs() }
-      db.tags.push(tag)
+      const tag = findOrCreateTag((args?.name as string) ?? '', (args?.color as string) ?? '#bf8b5e')
       save(db)
       return tag
     }
@@ -487,13 +552,9 @@ export function handleCommand(cmd: string, args: Args): unknown {
       const assignments = (args?.assignments as { bookmark_id: string; folder_name: string }[]) ?? []
       let moved = 0
       for (const a of assignments) {
-        const b = db.bookmarks.find((x) => x.id === a.bookmark_id)
+        const folder = findOrCreateFolder(a.folder_name)
+        const b = liveBookmarks().find((x) => x.id === a.bookmark_id)
         if (!b) continue
-        let folder = db.folders.find((f) => f.name === a.folder_name)
-        if (!folder) {
-          folder = { id: nextId('fold'), name: a.folder_name, parent_id: null, created_at: nowSecs() }
-          db.folders.push(folder)
-        }
         b.folder_id = folder.id
         b.updated_at = nowSecs()
         moved += 1
@@ -567,24 +628,12 @@ export function handleCommand(cmd: string, args: Args): unknown {
       let imported = 0
       inputs.forEach((input, i) => {
         try {
-          let folderId: string | null = null
-          if (input.folder_name) {
-            let folder = db.folders.find((f) => f.name === input.folder_name)
-            if (!folder) {
-              folder = { id: nextId('fold'), name: input.folder_name, parent_id: null, created_at: nowSecs() }
-              db.folders.push(folder)
-            }
-            folderId = folder.id
-          }
-          const tagIds: string[] = []
-          for (const name of (input.tag_names ?? '').split(/[,;]/).map((s) => s.trim()).filter(Boolean)) {
-            let t = db.tags.find((x) => x.name.toLowerCase() === name.toLowerCase())
-            if (!t) {
-              t = { id: nextId('tag'), name, color: '#bf8b5e', created_at: nowSecs() }
-              db.tags.push(t)
-            }
-            tagIds.push(t.id)
-          }
+          const folderId = input.folder_name ? findOrCreateFolder(input.folder_name).id : null
+          const tagIds = (input.tag_names ?? '')
+            .split(/[,;]/)
+            .map((name) => name.trim())
+            .filter(Boolean)
+            .map((name) => findOrCreateTag(name, '#6366f1').id)
           addBookmarkRecord({ url: input.url, title: input.title, description: input.description, folder_id: folderId, tag_ids: tagIds })
           imported += 1
         } catch (e) {
@@ -686,9 +735,9 @@ export function handleCommand(cmd: string, args: Args): unknown {
       return null
 
     default:
-      // Unknown command: resolve benignly rather than rejecting, so a command
-      // the mock does not model yet can never cause an unhandled rejection.
-      console.warn(`[bombadil mock] unhandled command: ${cmd}`)
+      // A command the fake does not model: resolve, but log an error so that the
+      // noConsoleErrors property fails and the gap gets noticed.
+      console.error(`[bombadil mock] unhandled command: ${cmd}`)
       return null
   }
 }

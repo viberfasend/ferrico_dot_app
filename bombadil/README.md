@@ -43,28 +43,36 @@ variable if you want to point it at a specific build.
 
 ## The properties
 
-`specification.ts` re-exports Bombadil's default properties (no uncaught
-exceptions, no unhandled promise rejections, no console errors, no HTTP error
-codes) and adds invariants mapped from the vitest suite:
+`specification.ts` keeps Bombadil's default properties (no uncaught exceptions,
+unhandled rejections, console errors or HTTP errors) and adds its own:
 
-- `sidebarSelectionMatchesHeading` — the view title always matches the sidebar
-  row marked `aria-current="page"`.
-- `loadingEventuallyResolves` — the loading skeleton is gone within 10s of any
-  state.
-- `overlaysAreClosable` / `escapeClosesOverlays` — every open dialog/settings
-  page has a close control, and Escape closes it (or navigates back).
-- `searchClearButtonMatchesInput` / `escapeClearsSearchField` — the search
-  field's clear button tracks its content, and Escape clears the field.
-- `addedBookmarksPersist` — a bookmark added through the UI is found in the
-  persisted database afterwards.
-- `invalidFormIsNotSubmitted` — submitting New Bookmark with empty URL/title
-  keeps the dialog open.
-- `newBookmarkShortcutOpensDialog` — Ctrl+N / ⌘N opens the New Bookmark dialog.
-- `tagNamesAreUnique` — tag creation never produces duplicate sidebar entries.
+| Property | Checks |
+| --- | --- |
+| `sidebarSelectionMatchesHeading` | The view title names the marked sidebar row |
+| `listMatchesBackend` | The list shows exactly what the backend holds for the view and search query |
+| `validBookmarkIsSaved` | Saving closes the dialog and adds exactly that bookmark |
+| `incompleteBookmarkIsNotSubmitted` | Without a URL or title, nothing reaches the backend |
+| `unsafeUrlIsRefused` | `javascript:`, `data:` and `vbscript:` URLs show an error and add nothing |
+| `noUnexpectedErrorBanner` | Nothing else ends in an error banner |
+| `overlaysAreClosable`, `escapeClosesOverlays` | Every dialog has a close button and closes on Escape |
+| `escapeClearsSearchField`, `searchClearButtonMatchesInput` | The search field clears as it should |
+| `newBookmarkShortcutOpensDialog` | Ctrl+N / ⌘N opens New Bookmark |
+| `loadingEventuallyResolves` | The loading skeleton goes away |
+| `tagNamesAreUnique` | No tag name appears twice in the sidebar |
 
-Custom actions and extractors run **inside the page** and are therefore written
-self-contained (no closures over module scope); property thunks run on the
-Bombadil side and read extracted state via `cell.current`.
+When you add a property, **break the app on purpose once** and check that the
+property fails. Keep deadlines short: with about 20 random actions per second, a
+later click soon repairs or hides most broken states.
+
+## What this does not test
+
+The real app. Chromium runs the frontend against a fake, so Rust commands, IPC,
+permissions, native dialogs, the system webview and the mobile UI stay untested.
+
+The fake is written by hand. **A change to the behaviour of a command in
+`src-tauri/src/db.rs` needs the same change in `fake-backend.ts`**; nothing checks
+that automatically. A command the fake does not know logs an error, which fails
+`noConsoleErrors`.
 
 ## CI
 
